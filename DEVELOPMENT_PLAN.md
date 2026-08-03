@@ -1,0 +1,232 @@
+# LazyCanvas — Development Plan
+
+*A virtualized, infinitely pannable and zoomable 2D canvas primitive for Jetpack Compose.*
+
+---
+
+## 1. Goal and positioning
+
+Ship the only Compose canvas that survives 10,000 nodes, proven by a benchmark
+suite rather than asserted.
+
+Prior art exists but at toy scale:
+[XingRay/compose-infinite-canvas](https://github.com/XingRay/compose-infinite-canvas)
+(Maven Central, 0.2.0, 12 stars) already does pan/zoom, composable node content,
+bezier connections, and box select — but has **no viewport culling**, which is the
+entire hard part. So the concept is validated and unclaimed; the moat is the
+engineering nobody has done, not the idea.
+
+**Non-goals for v1**, listed so they can't creep in: ink/stylus drawing, shape
+recognition, real-time collaboration, image/PDF export, minimap, alignment guides
+and snapping, undo/redo. Each is a legitimate v1.x or companion artifact.
+
+## 2. Locked decisions
+
+| Decision | Value | Consequence |
+|---|---|---|
+| Platform | **Android only** | Desktop/web — where node editors are most common — are out of scope, and the existing competitor is multiplatform. Mitigation: `lazycanvas` must stay free of Android-specific APIs (no `android.graphics`, no `Context`), so a later CMP port is a build-file change plus input handling, not a rewrite. **Enforced as an architectural rule.** |
+| Performance claim | **Headline feature** | The benchmark module is built in M1, not M7. The proof cannot be an afterthought. |
+| Connections/edges | **In v1** | Roughly three extra weeks and a harder architecture: edge culling differs from node culling, edges need a node-geometry registry, hit-testing needs distance-to-curve math. Kept in the single `lazycanvas` artifact — edges add no new dependencies, so splitting would buy cosmetics and cost API plumbing. Layered internally so it can be extracted later without breaking callers. |
+| Coordinates | `io.github.hagosalema:lazycanvas` | `io.github.*` is the fastest path through Sonatype Central Portal verification. |
+| Name | LazyCanvas | No Maven Central or GitHub collision. Slight overload with Compose's `Canvas` (drawing) accepted, because the `Lazy*` prefix communicates virtualization instantly. |
+
+## 3. Architecture
+
+### 3.1 Coordinate spaces
+
+Two explicit spaces, never converted implicitly — the most common source of bugs
+in canvas UIs:
+
+- **Canvas space** — unbounded content coordinates, where data lives.
+- **Viewport space** — pixels on screen, where pointer input arrives.
+
+`viewport = (canvas - offset) * zoom`, `canvas = viewport / zoom + offset`.
+`CanvasState` owns `offset`/`zoom` and exposes conversions plus
+`visibleCanvasRect` as public API. **Implemented in M0.**
+
+### 3.2 Item model — declared bounds
+
+Culling cannot require measurement, so nodes declare canvas-space bounds up
+front. This is acceptable because node position and size are already application
+state — that's what dragging mutates.
+
+```kotlin
+LazyCanvas(state = canvasState, modifier = Modifier.fillMaxSize()) {
+    nodes(
+        items = graph.nodes,
+        key = { it.id },
+        bounds = { Rect(it.x, it.y, it.x + it.w, it.y + it.h) },
+    ) { node ->                       // NodeScope: zoom, detail, isSelected
+        NodeCard(node)
+    }
+
+    edges(
+        items = graph.edges,
+        from = { it.sourceId }, to = { it.targetId },
+        anchor = EdgeAnchor.Auto,
+        routing = EdgeRouting.Bezier,
+    )
+}
+```
+
+The DSL takes `items` plus lambdas rather than eagerly building 10,000
+descriptors per recomposition — the same interval model `LazyColumn` uses. Content
+that must self-size may pass an unspecified size: it measures once, caches, and
+reports back through state.
+
+### 3.3 Culling
+
+Uniform spatial grid hash keyed by canvas-space cells; the visible set is the
+cells intersecting `visibleCanvasRect`. O(visible), not O(total), rebuilt
+incrementally as nodes move. An R-tree is the upgrade path if profiling demands
+it — a grid hash is the right call for scattered nodes and far easier to keep
+correct under mutation.
+
+### 3.4 Zoom strategy
+
+Zoom is a **draw-time layer transform, not a re-layout**. Consequences, all
+favorable: zooming never re-measures 10k nodes; text and vectors render crisp at
+final resolution instead of being rasterized at 1× and scaled; Compose already
+inverts layer transforms for hit-testing, so pointer input lands correctly for
+free. The one thing this breaks is affordances that must not scale (selection
+handles, labels), so `NodeScope` exposes `zoom` plus a `Modifier.constantSize()`
+counter-scale helper.
+
+### 3.5 Level of detail — the feature that makes 10k work
+
+1. **Full** — normal subcomposition, interactive.
+2. **Simplified** — composed, but the node opts into cheaper content via
+   `NodeScope.detail`.
+3. **Draw-only** — below a zoom threshold, nodes are **not composed at all**;
+   they render as draw commands in one batched pass.
+
+Tier 3 is the real lever: composition, not drawing, is what kills every existing
+implementation, and at low zoom the difference is imperceptible.
+
+### 3.6 Gestures
+
+Pan; pinch-zoom anchored to the centroid; fling with momentum and friction;
+rubber-banding at zoom limits; double-tap zoom; mouse/trackpad wheel zoom
+(tablets, ChromeOS, desktop mode); `zoomToFit`/`zoomToNode`; animated camera
+moves. Plus the conflict every canvas gets wrong: **node drag vs canvas pan vs
+marquee select** arbitration, and nested-scroll interop inside a scrollable
+parent.
+
+### 3.7 Selection and edges
+
+Selection: click, toggle, shift-range, marquee via spatial-index intersection,
+`selectAll`, drag-move of a multi-selection.
+
+Edges: straight / orthogonal / bezier routing; bbox culling that correctly keeps
+offscreen-endpoint edges crossing the viewport; **batched into a single draw
+pass** rather than one composable per edge; distance-to-curve hit-testing;
+optional composable labels culled independently. Interactive edge *creation*
+ships as primitives (anchor positions, drag callbacks); the full gesture is
+deferred to 1.1, since every app wants different semantics.
+
+### 3.8 Accessibility
+
+Semantics per node, spatially-ordered focus traversal, keyboard pan/zoom,
+TalkBack announcements for selection. Scoped modestly, not skipped — it's a
+credibility marker.
+
+## 4. Performance targets
+
+Contractual, since performance is the headline. Measured on a physical
+mid-range device, tracked in CI from M1:
+
+- 10,000 nodes, P90 frame time **under 16ms** while panning and zooming
+- Cull + layout **under 2ms** per frame at 10k
+- **Zero allocations** in the steady-state pan loop
+- Composition count bounded by the visible set, **asserted in tests**
+
+## 5. Toolchain
+
+Verified working as of M0:
+
+| Component | Version | Note |
+|---|---|---|
+| AGP | 9.3.1 | Built-in Kotlin; **no Kotlin plugin applied anywhere** |
+| Kotlin | 2.4.10 | Via AGP's built-in compilation |
+| Gradle | 9.6.1 | Config cache + build cache on |
+| Compose BOM | 2026.06.01 | `api(platform(...))` so consumers inherit versions |
+| compileSdk | 37 | Floor imposed by `androidx.core` 1.19+ |
+| minSdk | 24 | |
+| JDK | 21 | Pinned via `gradle/gradle-daemon-jvm.properties` |
+| Docs | Dokka 2.2.0 | Javadoc jar wired into the publication |
+| Publishing | vanniktech 0.37.0 | Central Portal |
+| Benchmarks | androidx.benchmark 1.4.1 | Macrobenchmark + baseline profiles |
+
+**Toolchain gotchas discovered in M0** (each cost a build failure, so they're
+recorded rather than rediscovered):
+
+1. AGP 9's new DSL is **incompatible** with `org.jetbrains.kotlin.android`.
+   Applying it fails with a class-cast error. Built-in Kotlin is mandatory, and
+   `android.builtInKotlin=false` is not a viable escape hatch. The `kotlin { }`
+   extension still exists for configuration.
+2. `androidx.core` 1.19+ requires `compileSdk = 37`.
+3. **Public-ABI tracking does not work yet** and is deferred to M6: the
+   standalone `binary-compatibility-validator` plugin registers no tasks (it keys
+   off the Kotlin plugin being applied), and KGP's experimental `abiValidation`
+   fails with "provider has no value" because its Android variant wiring is
+   incomplete. Both need re-evaluating before the API freeze.
+
+## 6. Milestones
+
+| # | Milestone | Exit criteria | State |
+|---|---|---|---|
+| **M0** | Scaffolding, CI, publishing pipeline | Library/sample/benchmark all build; `CanvasState` + 19 unit tests green; `publishToMavenLocal` produces AAR + sources + Dokka javadoc + POM + module metadata | **done** |
+| **M1** | Culling spike + benchmark harness | 10k static nodes rendering; `SubcomposeLayout` vs `LazyLayout` decided **by measurement**; frame-timing benchmark green in CI. **Decision gate.** | next |
+| **M2** | Viewport + gestures | Pan/zoom/fling/limits/focal anchoring; animated camera moves | |
+| **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | |
+| **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration, nested-scroll interop | |
+| **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing, labels | |
+| **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | |
+| **M7** | Docs + samples | Node editor, whiteboard, mind-map samples; Dokka site; README with GIFs | |
+| **M8** | 1.0.0 | Maven Central release, announce | |
+
+M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
+secrets are where solo library projects stall, and discovering that in M8 is how a
+project dies at 0.9.
+
+## 7. Publishing
+
+Mechanics live in [`PUBLISHING.md`](PUBLISHING.md). Summary:
+
+- `com.vanniktech.maven.publish` → Sonatype Central Portal, GPG-signed
+- Release triggered by a `v*` tag; the workflow refuses a tag that disagrees with
+  `VERSION_NAME`, and refuses SNAPSHOTs
+- Upload lands as a staging deployment; **releasing is manual**, so a bad tag
+  never becomes an immutable public artifact
+- SemVer: `0.x` through M7 signalling API churn, `1.0.0` at M8
+- Consumer hygiene: consumer ProGuard rules, baseline profile in the artifact,
+  Dokka API docs on GitHub Pages
+- Launch: README GIFs above the fold (highest-leverage asset for a visual
+  library), then r/androiddev, Android Weekly, jetc.dev, Kotlin Slack `#compose`
+
+## 8. Risks
+
+1. **The `LazyLayout` vs `SubcomposeLayout` choice** — highest technical risk.
+   `LazyLayout` offers prefetch and composition reuse but is experimental and can
+   break across Compose versions; `SubcomposeLayout` is stable and offers reuse
+   via `SubcomposeSlotReusePolicy`. M1 is a spike with a **measured** decision
+   gate, not an assumption.
+2. **Gesture arbitration** (node drag vs pan vs marquee) — most likely piece to
+   feel subtly wrong. Needs physical-device testing, not emulator.
+3. **Edge culling correctness** — the offscreen-endpoints case is easy to get
+   wrong and produces visible popping.
+4. **Scope creep** — mitigated by the §1 non-goals list.
+
+## 9. Open items
+
+- Benchmark target device not yet chosen; the performance claim is only as
+  credible as the hardware it's measured on.
+- Sonatype Central Portal account, namespace verification, and GPG key are not
+  set up yet — see [`PUBLISHING.md`](PUBLISHING.md). Needed before M8, but worth
+  doing early since it's the classic stall point.
+- GitHub repo not created yet. **Decided: it lives under the personal account
+  `HagosAlema`**, not a dedicated org — an org named `hagosalema` is impossible
+  because GitHub shares one namespace between users and orgs and that name is
+  already the personal account. An org remains available later: GitHub transfers
+  repos and sets up redirects automatically, so this doesn't foreclose anything.
+  Coordinates stay `io.github.hagosalema`, verified against that account.

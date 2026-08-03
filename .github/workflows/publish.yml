@@ -1,0 +1,52 @@
+name: Publish
+
+# Publishes to Maven Central when a version tag is pushed. The upload lands in a
+# staging deployment on the Central Portal; releasing it is a manual step, so a
+# bad tag never becomes an immutable public artifact. See PUBLISHING.md.
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install platform 37
+        run: sdkmanager --install "platforms;android-37"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify the tag matches VERSION_NAME
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION=$(grep '^VERSION_NAME=' gradle.properties | cut -d= -f2)
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "Tag $TAG does not match VERSION_NAME $VERSION"
+            exit 1
+          fi
+          case "$VERSION" in
+            *SNAPSHOT) echo "Refusing to release a SNAPSHOT version"; exit 1 ;;
+          esac
+
+      - name: Unit tests
+        run: ./gradlew :lazycanvas:test
+
+      - name: Publish to Maven Central
+        run: ./gradlew publishToMavenCentral --no-configuration-cache
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}

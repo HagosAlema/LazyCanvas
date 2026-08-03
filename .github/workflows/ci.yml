@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Must match gradle/gradle-daemon-jvm.properties. AGP 9.x and Kotlin 2.4
+      # do not support JDK 26.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install platform 37
+        run: sdkmanager --install "platforms;android-37"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests
+        run: ./gradlew :lazycanvas:test
+
+      - name: Assemble library
+        run: ./gradlew :lazycanvas:assembleRelease
+
+      - name: Assemble sample and benchmark
+        run: ./gradlew :sample:assembleDebug :benchmark:assembleBenchmark
+
+      - name: API docs
+        run: ./gradlew :lazycanvas:dokkaGenerate
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: '**/build/reports/tests/**'
