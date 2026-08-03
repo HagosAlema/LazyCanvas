@@ -57,6 +57,9 @@ dependencies {
     api(platform(libs.androidx.compose.bom))
     api(libs.androidx.compose.foundation)
     api(libs.androidx.compose.ui)
+    // Declared explicitly rather than leaned on transitively through foundation:
+    // the camera animation API exposes AnimationSpec in its public signature.
+    api(libs.androidx.compose.animation.core)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

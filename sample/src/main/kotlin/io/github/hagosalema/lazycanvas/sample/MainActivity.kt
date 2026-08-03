@@ -5,7 +5,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,27 +17,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import io.github.hagosalema.lazycanvas.ExperimentalLazyCanvasApi
 import io.github.hagosalema.lazycanvas.LazyCanvas
 import io.github.hagosalema.lazycanvas.LazyCanvasScope
-import io.github.hagosalema.lazycanvas.LazyLayoutCanvas
 import io.github.hagosalema.lazycanvas.NodeScope
 import io.github.hagosalema.lazycanvas.rememberCanvasState
-
-/** Which implementation to exercise. The benchmark selects this via intent extra. */
-private const val ExtraImplementation = "impl"
-private const val ImplLazyLayout = "lazylayout"
+import kotlinx.coroutines.launch
 
 private const val GridSide = 100
 private const val NodeCount = GridSide * GridSide
@@ -56,12 +48,10 @@ private val SceneBounds = Rect(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val startWithLazyLayout =
-            intent?.getStringExtra(ExtraImplementation) == ImplLazyLayout
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    CanvasStressDemo(startWithLazyLayout = startWithLazyLayout)
+                    CanvasStressDemo()
                 }
             }
         }
@@ -99,12 +89,11 @@ private fun buildNodes(): List<DemoNode> = List(NodeCount) { index ->
  * handling is M2. This screen exists to prove culling works and to give the
  * macrobenchmark something to drag.
  */
-@OptIn(ExperimentalLazyCanvasApi::class)
 @Composable
-private fun CanvasStressDemo(startWithLazyLayout: Boolean) {
+private fun CanvasStressDemo() {
     val nodes = remember { buildNodes() }
     val state = rememberCanvasState(initialZoom = 1f, zoomRange = 0.02f..4f)
-    var useLazyLayout by remember { mutableStateOf(startWithLazyLayout) }
+    val scope = rememberCoroutineScope()
 
     val declareContent: LazyCanvasScope.() -> Unit = {
         nodes(
@@ -129,39 +118,23 @@ private fun CanvasStressDemo(startWithLazyLayout: Boolean) {
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f),
             )
-            Button(onClick = { useLazyLayout = !useLazyLayout }) {
-                Text(if (useLazyLayout) "LazyLayout" else "Subcompose")
-            }
-            Button(onClick = { state.zoomToFit(SceneBounds, padding = 24f) }) {
+            Button(onClick = { scope.launch { state.animateZoomToFit(SceneBounds, padding = 24f) } }) {
                 Text("Fit")
+            }
+            Button(onClick = { scope.launch { state.animateTo(Offset.Zero, targetZoom = 1f) } }) {
+                Text("Reset")
             }
         }
 
-        Box(
+        // Pan, pinch, fling, double-tap zoom, and wheel zoom all come from the
+        // library now — the canvas handles its own input.
+        LazyCanvas(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-                .pointerInput(Unit) {
-                    detectTransformGestures { centroid, pan, zoomChange, _ ->
-                        state.pan(pan)
-                        state.zoomBy(zoomChange, centroid)
-                    }
-                },
-        ) {
-            if (useLazyLayout) {
-                LazyLayoutCanvas(
-                    modifier = Modifier.fillMaxSize(),
-                    state = state,
-                    content = declareContent,
-                )
-            } else {
-                LazyCanvas(
-                    modifier = Modifier.fillMaxSize(),
-                    state = state,
-                    content = declareContent,
-                )
-            }
-        }
+                .fillMaxWidth(),
+            state = state,
+            content = declareContent,
+        )
     }
 }
 

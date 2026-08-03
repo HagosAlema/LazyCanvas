@@ -11,15 +11,14 @@ import org.junit.runner.RunWith
 
 private const val SamplePackage = "io.github.hagosalema.lazycanvas.sample"
 private const val SampleActivity = "$SamplePackage.MainActivity"
-private const val ExtraImplementation = "impl"
 
 /**
- * The M1 decision gate: frame timing while panning a 10,000-node canvas, measured
- * for both candidate implementations.
+ * Frame timing while panning a 10,000-node canvas — the evidence behind the
+ * performance claim, which is why it exists from M1 rather than at the end.
  *
- * This is the evidence behind the performance claim, which is why it exists in M1
- * rather than at the end. Run it on a physical mid-range device — emulator frame
- * timing is not evidence of anything.
+ * Run it on a physical device; emulator frame timing is not evidence of anything.
+ * The metric that matters is `frameOverrunMs`, which is measured against the
+ * device's actual frame deadline and so does not silently assume 60Hz.
  *
  * ```
  * ./gradlew :benchmark:connectedBenchmarkAndroidTest
@@ -32,12 +31,7 @@ class CanvasFrameBenchmark {
     val benchmarkRule: MacrobenchmarkRule = MacrobenchmarkRule()
 
     @Test
-    fun panSubcomposeLayout() = measurePan(implementation = "subcompose")
-
-    @Test
-    fun panLazyLayout() = measurePan(implementation = "lazylayout")
-
-    private fun measurePan(implementation: String) = benchmarkRule.measureRepeated(
+    fun pan() = benchmarkRule.measureRepeated(
         packageName = SamplePackage,
         metrics = listOf(FrameTimingMetric()),
         iterations = 10,
@@ -48,7 +42,6 @@ class CanvasFrameBenchmark {
             startActivityAndWait(
                 Intent(Intent.ACTION_MAIN).apply {
                     setClassName(SamplePackage, SampleActivity)
-                    putExtra(ExtraImplementation, implementation)
                 },
             )
         },

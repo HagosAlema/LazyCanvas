@@ -47,13 +47,17 @@ private val TopLeftOrigin = TransformOrigin(0f, 0f)
  * do not re-measure individual nodes, whose constraints are unchanged.
  *
  * @param state camera position and magnification. Hoist it to drive the canvas
- *   programmatically, e.g. [CanvasState.zoomToFit].
+ *   programmatically, e.g. [CanvasState.animateZoomToFit].
+ * @param gesturesEnabled pan, pinch-zoom, fling, double-tap-zoom, and wheel zoom.
+ *   Turn off to drive the camera exclusively from code, or to supply your own
+ *   input handling via [Modifier.canvasGestures].
  * @param content node declarations. Re-evaluated when the caller recomposes.
  */
 @Composable
 public fun LazyCanvas(
     modifier: Modifier = Modifier,
     state: CanvasState = rememberCanvasState(),
+    gesturesEnabled: Boolean = true,
     content: LazyCanvasScope.() -> Unit,
 ) {
     val provider = CanvasItemProvider(LazyCanvasScopeImpl().apply(content).intervals)
@@ -67,6 +71,7 @@ public fun LazyCanvas(
         state = subcomposeState,
         modifier = modifier
             .clipToBounds()
+            .canvasGestures(state, enabled = gesturesEnabled)
             .graphicsLayer {
                 // Reading camera state here defers pan/zoom to the layer phase:
                 // no recomposition, and no re-layout of node content.

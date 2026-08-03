@@ -2,11 +2,11 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M1 — culling core.** Not published yet. `LazyCanvas` composes only
-> the nodes intersecting the viewport, verified host-side against 10,000 declared
-> nodes. Gestures still live in the sample rather than the library (M2), and
-> level-of-detail (M3), selection (M4), and edges (M5) are not built yet. See
-> [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md).
+> **Status: M2 — culling core plus gestures.** Not published yet. `LazyCanvas`
+> composes only the nodes intersecting the viewport (verified host-side against
+> 10,000 declared nodes) and handles pan, pinch-zoom, fling, double-tap zoom, and
+> wheel zoom. Level-of-detail (M3), selection (M4), and edges (M5) are not built
+> yet. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md).
 
 ## Why
 
@@ -78,10 +78,18 @@ hand. `visibleCanvasRect` is the region culling is computed against.
 ```kotlin
 val state = rememberCanvasState()   // survives config change and process death
 
+// Immediate, for driving from your own input handling.
 state.pan(dragDelta)                // content follows the pointer at any zoom
 state.zoomBy(pinchChange, centroid) // anchored: the point under your fingers stays put
-state.zoomToFit(contentBounds, padding = 32f)
+
+// Animated, from a coroutine. Zoom interpolates geometrically, because
+// magnification is perceived as a ratio rather than a distance.
+state.animateZoomToFit(contentBounds, padding = 32f)
+state.animateZoomTo(2f, focus = tapPosition)
 ```
+
+Every camera mover shares a `MutatorMutex`, so a touch cancels an in-flight
+animation instead of fighting it, and two animations can't interleave.
 
 ## Modules
 

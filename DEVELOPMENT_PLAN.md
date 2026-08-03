@@ -191,7 +191,7 @@ recorded rather than rediscovered):
 |---|---|---|---|
 | **M0** | Scaffolding, CI, publishing pipeline | Library/sample/benchmark all build; `CanvasState` + 19 unit tests green; `publishToMavenLocal` produces AAR + sources + Dokka javadoc + POM + module metadata | **done** |
 | **M1** | Culling spike + benchmark harness | 10k static nodes rendering; `SubcomposeLayout` vs `LazyLayout` decided **by measurement**; frame-timing benchmark running on device | **done** — see §6.1 |
-| **M2** | Viewport + gestures | Pan/zoom/fling/limits/focal anchoring; animated camera moves | |
+| **M2** | Viewport + gestures | Pan/zoom/fling/limits/focal anchoring; animated camera moves | **done** — see §6.2 |
 | **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | |
 | **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration, nested-scroll interop | |
 | **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing, labels | |
@@ -243,6 +243,65 @@ misses its deadline on a 120Hz panel. Known headroom, all deferred by design:
    violate the zero-allocation target and are M3 work.
 3. **Index rebuild granularity.** The spatial index rebuilds wholesale whenever
    the caller recomposes, even if one node moved.
+
+### 6.2 M2 notes
+
+Gestures moved into the library: `LazyCanvas` now handles its own input, and
+`Modifier.canvasGestures` is public for anyone driving a `CanvasState` from their
+own layout. The `LazyLayoutCanvas` spike was deleted, so only one implementation
+is carried forward.
+
+**Camera ownership is arbitrated by a `MutatorMutex`.** Every camera mover — a
+fling, an `animateZoomToFit`, a finger on the screen — goes through it. Touch takes
+`MutatePriority.UserInput`, so a new touch cancels an animation in flight instead of
+fighting it, and two `animateTo` calls can't interleave into a garbled path.
+
+**Two API constraints shaped the implementation** and are worth recording:
+
+1. `AwaitPointerEventScope` is `@RestrictsSuspension`, so the pointer loop cannot
+   suspend on the camera mutex. Instead a coroutine launched at gesture start holds
+   the camera at user-input priority and is cancelled in a `finally` — a leaked
+   holder would starve every later animation, since `MutatorMutex` refuses lower
+   priorities.
+2. Camera animations call `withFrameNanos`, so host-side tests need a
+   `TestMonotonicFrameClock` in context; `runTest` alone throws. Coroutines started
+   with `TestScope.async` also need the clock passed explicitly, since the scope's
+   context is not the caller's.
+
+**Zoom interpolates geometrically** (each animation step multiplies rather than
+adds), because magnification is perceived as a ratio — a linear 1×→16× animation
+spends most of its time looking zoomed in. The test asserts this against `offset`
+as a progress oracle rather than against wall-clock samples, so it does not depend
+on easing curve or frame cadence.
+
+**Deferred from M2:** zoom rubber-banding at the range limits. Overshoot would
+require `CanvasState.zoom` to hold an out-of-range value mid-gesture, which breaks
+the invariant that `zoom` is always within `zoomRange` — a documented, tested
+guarantee worth more than the bounce. Revisit with a separate overshoot value if it
+proves worth the complexity.
+
+**Re-measured after moving gestures into the library** (same device and workload
+as §6.1, so the columns are comparable):
+
+| Metric | M1 (sample-side pan, no fling) | M2 (library gestures + fling) |
+|---|---|---|
+| `frameDurationCpuMs` P50 | 6.09 | 6.47 |
+| `frameDurationCpuMs` P90 | 12.28 | 12.87 |
+| `frameOverrunMs` P90 | +5.62 | +5.97 |
+| frame count (median) | 97 | 105.5 |
+
+Gestures cost roughly 0.4–0.6ms at P50/P90. The ~9% rise in frame count is the
+fling doing its job — the camera keeps moving (and keeps culling) after the finger
+lifts, which is frames that previously did not exist. Still short of the
+`frameOverrunMs` P90 ≤ 0 target; the fix is M3, not tuning here.
+
+Verified on the device by hand as well as by benchmark: panning moves the camera
+*further* than the raw swipe distance (fling coasting), new nodes compose as the
+camera enters fresh territory, and zoom stays at exactly 1.00× throughout a pan.
+
+**Known debt:** the test suite still uses the deprecated `createComposeRule`; the
+v2 replacement switches to `StandardTestDispatcher` and may need explicit
+synchronization, so migrating is its own task.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a

@@ -1,5 +1,10 @@
 package io.github.hagosalema.lazycanvas
 
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.MutatePriority
+import androidx.compose.foundation.MutatorMutex
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -14,6 +19,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
+import kotlin.math.pow
 
 /** Default values used by [CanvasState] and `LazyCanvas`. */
 public object CanvasDefaults {
@@ -185,6 +191,99 @@ public class CanvasState(
         _zoom = zoom.coerceIn(zoomRange.start, zoomRange.endInclusive)
         _offset = offset
     }
+
+    /**
+     * Serializes everything that moves the camera, so a fling, a `zoomToFit`
+     * animation, and a finger on the screen can't fight over it. Touch input uses
+     * [MutatePriority.UserInput], which cancels any animation in flight.
+     */
+    private val cameraMutex = MutatorMutex()
+
+    /**
+     * Animates the camera to [targetOffset] and [targetZoom].
+     *
+     * Zoom interpolates geometrically (each step multiplies rather than adds),
+     * because magnification is perceived as a ratio: linear interpolation from 1×
+     * to 8× spends most of its time looking zoomed-in.
+     *
+     * Cancels any camera animation already running, and is itself cancelled by
+     * touch input.
+     */
+    public suspend fun animateTo(
+        targetOffset: Offset,
+        targetZoom: Float = zoom,
+        animationSpec: AnimationSpec<Float> = spring(),
+    ) {
+        val clampedZoom = targetZoom.coerceIn(zoomRange.start, zoomRange.endInclusive)
+        cameraMutex.mutate {
+            val startOffset = _offset
+            val startZoom = _zoom
+            val zoomRatio = clampedZoom / startZoom
+            animate(initialValue = 0f, targetValue = 1f, animationSpec = animationSpec) { t, _ ->
+                _zoom = startZoom * zoomRatio.pow(t)
+                _offset = Offset(
+                    x = startOffset.x + (targetOffset.x - startOffset.x) * t,
+                    y = startOffset.y + (targetOffset.y - startOffset.y) * t,
+                )
+            }
+        }
+    }
+
+    /**
+     * Animates [zoom] to [targetZoom] while keeping the canvas point under [focus]
+     * pinned to that screen position — the animated counterpart of [zoomTo], and
+     * what double-tap-to-zoom uses.
+     */
+    public suspend fun animateZoomTo(
+        targetZoom: Float,
+        focus: Offset = viewportCenter(),
+        animationSpec: AnimationSpec<Float> = spring(),
+    ) {
+        val clampedZoom = targetZoom.coerceIn(zoomRange.start, zoomRange.endInclusive)
+        cameraMutex.mutate {
+            val startZoom = _zoom
+            if (clampedZoom == startZoom) return@mutate
+            val canvasAtFocus = viewportToCanvas(focus)
+            val zoomRatio = clampedZoom / startZoom
+            animate(initialValue = 0f, targetValue = 1f, animationSpec = animationSpec) { t, _ ->
+                val currentZoom = startZoom * zoomRatio.pow(t)
+                _zoom = currentZoom
+                // Recomputed every frame, so the focal point stays put for the
+                // whole animation rather than only at its endpoints.
+                _offset = canvasAtFocus - focus / currentZoom
+            }
+        }
+    }
+
+    /** Animated counterpart of [zoomToFit]. No-ops on an unmeasured viewport. */
+    public suspend fun animateZoomToFit(
+        bounds: Rect,
+        padding: Float = 0f,
+        animationSpec: AnimationSpec<Float> = spring(),
+    ) {
+        val size = _viewportSize
+        if (size.width == 0 || size.height == 0) return
+        if (bounds.width <= 0f || bounds.height <= 0f) return
+
+        val availableWidth = (size.width - 2 * padding).coerceAtLeast(1f)
+        val availableHeight = (size.height - 2 * padding).coerceAtLeast(1f)
+        val fitted = minOf(availableWidth / bounds.width, availableHeight / bounds.height)
+            .coerceIn(zoomRange.start, zoomRange.endInclusive)
+
+        animateTo(
+            targetOffset = bounds.center - Offset(size.width / 2f, size.height / 2f) / fitted,
+            targetZoom = fitted,
+            animationSpec = animationSpec,
+        )
+    }
+
+    /**
+     * Runs [block] with user-input priority, cancelling any camera animation in
+     * flight. Gesture handling wraps a whole touch sequence — drag through fling —
+     * in this, so a new touch always wins.
+     */
+    internal suspend fun <R> withUserGesture(block: suspend () -> R): R =
+        cameraMutex.mutate(MutatePriority.UserInput) { block() }
 
     private fun viewportCenter(): Offset =
         Offset(_viewportSize.width / 2f, _viewportSize.height / 2f)
