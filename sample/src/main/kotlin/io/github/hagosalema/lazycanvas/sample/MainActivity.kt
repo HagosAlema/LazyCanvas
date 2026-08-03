@@ -23,11 +23,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.hagosalema.lazycanvas.LazyCanvas
 import io.github.hagosalema.lazycanvas.LazyCanvasScope
+import io.github.hagosalema.lazycanvas.NodeDetail
 import io.github.hagosalema.lazycanvas.NodeScope
 import io.github.hagosalema.lazycanvas.rememberCanvasState
 import kotlinx.coroutines.launch
@@ -100,6 +102,16 @@ private fun CanvasStressDemo() {
             items = nodes,
             bounds = { Rect(it.x, it.y, it.x + NodeExtent, it.y + NodeExtent) },
             key = { it.id },
+            // Zoomed far out, all 10,000 of these draw in one batched pass and are
+            // never composed. Offset and Size are inline value classes, so this
+            // allocates nothing per node.
+            placeholder = { node ->
+                drawRect(
+                    color = node.color,
+                    topLeft = Offset(left, top),
+                    size = Size(width, height),
+                )
+            },
         ) { node ->
             NodeCard(node)
         }
@@ -124,6 +136,11 @@ private fun CanvasStressDemo() {
             Button(onClick = { scope.launch { state.animateTo(Offset.Zero, targetZoom = 1f) } }) {
                 Text("Reset")
             }
+            // Lands in the Simplified tier: nodes still compose, but without labels.
+            // Used by the benchmark to separate canvas cost from node-content cost.
+            Button(onClick = { state.snapTo(Offset.Zero, zoom = 0.4f) }) {
+                Text("Mid")
+            }
         }
 
         // Pan, pinch, fling, double-tap zoom, and wheel zoom all come from the
@@ -147,9 +164,9 @@ private fun NodeScope.NodeCard(node: DemoNode) {
             .border(1.dp, Color.White.copy(alpha = 0.35f)),
         contentAlignment = Alignment.Center,
     ) {
-        // Reading zoom here means labels recompose on zoom — deliberate, and a
-        // preview of the level-of-detail work in M3.
-        if (zoom > 0.5f) {
+        // Reading detail here means labels recompose when the tier changes —
+        // deliberate: a label that can't be read is pure cost.
+        if (detail == NodeDetail.Full) {
             Text(
                 text = node.id.toString(),
                 color = Color.White,

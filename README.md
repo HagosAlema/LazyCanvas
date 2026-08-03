@@ -2,11 +2,10 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M2 — culling core plus gestures.** Not published yet. `LazyCanvas`
-> composes only the nodes intersecting the viewport (verified host-side against
-> 10,000 declared nodes) and handles pan, pinch-zoom, fling, double-tap zoom, and
-> wheel zoom. Level-of-detail (M3), selection (M4), and edges (M5) are not built
-> yet. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md).
+> **Status: M3 — culling, gestures, level-of-detail.** Not published yet. On a
+> Galaxy S20 FE at 120Hz, 10,000 nodes all on screen at once pan with ~2.7ms of
+> frame budget to spare at P90. Selection (M4) and edges (M5) are not built yet.
+> See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md).
 
 ## Why
 
@@ -16,7 +15,10 @@ diagram tool, floor plan, or seat picker hand-rolls one — and the hand-rolled
 version composes every node eagerly, which is fine at 50 nodes and falls over at
 5,000.
 
-LazyCanvas is built around that one problem:
+LazyCanvas is built around that one problem, and the performance claim is measured
+on a physical device rather than asserted — see
+[`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.3 for the numbers, the hardware, and
+the case that still misses its target.
 
 - **Real viewport culling.** Nodes declare their bounds in canvas space, so only
   what's actually visible gets composed — the same contract `LazyColumn` items
@@ -55,8 +57,35 @@ possible without measuring: the canvas decides what to compose by intersecting
 rects. It costs nothing in practice, because a node's position and size are
 already application state — that's exactly what dragging a node mutates.
 
-Inside a node, `zoom` is available for content that should change with
+Inside a node, `zoom` and `detail` are available for content that should change with
 magnification (labels, detail, counter-scaled handles).
+
+## Level of detail
+
+The single largest lever the canvas has. Composition — not drawing — is what makes
+large scenes janky, so past a zoom threshold nodes stop being composed entirely and
+render as draw commands instead:
+
+```kotlin
+nodes(
+    items = graph.nodes,
+    bounds = { ... },
+    key = { it.id },
+    placeholder = { node ->
+        // Zoomed out: drawn in one batched pass, never composed.
+        drawRect(node.color, Offset(left, top), Size(width, height))
+    },
+) { node ->
+    // Zoomed in: a real composable, with state and input.
+    if (detail == NodeDetail.Full) Text(node.label)
+    NodeBody(node)
+}
+```
+
+Supplying `placeholder` is what opts a node into that tier — without one it keeps
+composing at every zoom, which is correct but slower. Geometry arrives as primitives
+rather than a `Rect` because this path can run for thousands of nodes per frame, and
+`Offset`/`Size` are inline value classes while `Rect` is not.
 
 ## Two coordinate spaces
 

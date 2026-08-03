@@ -4,7 +4,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.SubcomposeLayout
@@ -16,9 +18,9 @@ import androidx.compose.ui.unit.IntSize
 import kotlin.math.roundToInt
 
 /**
- * How many scrolled-out node compositions to retain for reuse. Reuse is what
- * keeps panning cheap: a node leaving the viewport hands its composition to the
- * next one entering, instead of being discarded and rebuilt.
+ * How many scrolled-out node compositions to retain for reuse. Reuse is what keeps
+ * panning cheap: a node leaving the viewport hands its composition to the next one
+ * entering, instead of being discarded and rebuilt.
  */
 private const val MaxRetainedSlots = 32
 
@@ -28,8 +30,8 @@ private val TopLeftOrigin = TransformOrigin(0f, 0f)
  * A virtualized, infinitely pannable and zoomable canvas.
  *
  * Only nodes intersecting the viewport are composed. Nodes declare canvas-space
- * bounds up front (see [LazyCanvasScope]), so the canvas can decide what to
- * compose by intersecting rects rather than by measuring content.
+ * bounds up front (see [LazyCanvasScope]), so the canvas can decide what to compose
+ * by intersecting rects rather than by measuring content.
  *
  * ## Why zoom is cheap
  *
@@ -43,14 +45,22 @@ private val TopLeftOrigin = TransformOrigin(0f, 0f)
  * The one thing this breaks is content that must *not* scale — selection handles,
  * labels. Those read [NodeScope.zoom] and counter-scale.
  *
- * Panning and zooming re-run the measure pass (to recompute the visible set) but
- * do not re-measure individual nodes, whose constraints are unchanged.
+ * Panning and zooming re-run the measure pass (to recompute the visible set) but do
+ * not re-measure individual nodes, whose constraints are unchanged.
+ *
+ * ## Level of detail
+ *
+ * Zoomed out past [LodThresholds.drawOnlyBelow], nodes that supplied a
+ * `placeholder` are drawn in a single batched pass and **not composed at all**.
+ * Between that and [LodThresholds.simplifiedBelow] they compose with
+ * [NodeScope.detail] reporting [NodeDetail.Simplified].
  *
  * @param state camera position and magnification. Hoist it to drive the canvas
  *   programmatically, e.g. [CanvasState.animateZoomToFit].
  * @param gesturesEnabled pan, pinch-zoom, fling, double-tap-zoom, and wheel zoom.
- *   Turn off to drive the camera exclusively from code, or to supply your own
- *   input handling via [Modifier.canvasGestures].
+ *   Turn off to drive the camera exclusively from code, or to supply your own input
+ *   handling via [Modifier.canvasGestures].
+ * @param lod zoom levels at which nodes drop to cheaper rendering.
  * @param content node declarations. Re-evaluated when the caller recomposes.
  */
 @Composable
@@ -58,11 +68,12 @@ public fun LazyCanvas(
     modifier: Modifier = Modifier,
     state: CanvasState = rememberCanvasState(),
     gesturesEnabled: Boolean = true,
+    lod: LodThresholds = LodThresholds(),
     content: LazyCanvasScope.() -> Unit,
 ) {
     val provider = CanvasItemProvider(LazyCanvasScopeImpl().apply(content).intervals)
-    val holder = remember { SpatialIndexHolder() }
-    val nodeScope = remember(state) { NodeScopeImpl(state) }
+    val holder = remember { CanvasMeasureHolder() }
+    val nodeScope = remember(state, lod) { NodeScopeImpl(state, lod) }
     val subcomposeState = remember {
         SubcomposeLayoutState(SubcomposeSlotReusePolicy(MaxRetainedSlots))
     }
@@ -73,14 +84,33 @@ public fun LazyCanvas(
             .clipToBounds()
             .canvasGestures(state, enabled = gesturesEnabled)
             .graphicsLayer {
-                // Reading camera state here defers pan/zoom to the layer phase:
-                // no recomposition, and no re-layout of node content.
+                // Reading camera state here defers pan/zoom to the layer phase: no
+                // recomposition, and no re-layout of node content.
                 val currentZoom = state.zoom
                 scaleX = currentZoom
                 scaleY = currentZoom
                 translationX = -state.offset.x * currentZoom
                 translationY = -state.offset.y * currentZoom
                 transformOrigin = TopLeftOrigin
+            }
+            // Placed after graphicsLayer so it draws inside the camera transform,
+            // which means placeholders draw in canvas coordinates like nodes do.
+            .drawBehind {
+                val drawOnly = holder.drawOnly
+                if (drawOnly.size == 0) return@drawBehind
+                // One scope, mutated per node: the whole point of the draw-only tier
+                // is that thousands of nodes cost no allocations.
+                val scope = holder.placeholderScope(this)
+                for (n in 0 until drawOnly.size) {
+                    val itemIndex = drawOnly[n]
+                    scope.moveTo(
+                        left = holder.index.leftOf(itemIndex),
+                        top = holder.index.topOf(itemIndex),
+                        width = holder.index.widthOf(itemIndex),
+                        height = holder.index.heightOf(itemIndex),
+                    )
+                    provider.drawPlaceholder(scope, itemIndex)
+                }
             },
     ) { constraints ->
         require(constraints.hasBoundedWidth && constraints.hasBoundedHeight) {
@@ -94,61 +124,189 @@ public fun LazyCanvas(
         state.updateViewportSize(IntSize(viewportWidth, viewportHeight))
 
         holder.ensureBuilt(provider)
-        // Reading visibleCanvasRect subscribes this measure pass to the camera,
-        // so panning and zooming recompute the visible set.
+        // Reading visibleCanvasRect subscribes this measure pass to the camera, so
+        // panning and zooming recompute the visible set.
         holder.index.query(state.visibleCanvasRect, holder.visible)
 
         val visible = holder.visible
-        val placeables = ArrayList<Placeable>(visible.size)
-        val positions = ArrayList<IntOffset>(visible.size)
+        val drawOnlyTier = state.zoom < lod.drawOnlyBelow
+        holder.drawOnly.clear()
+        holder.beginPlacement(visible.size)
 
         for (n in 0 until visible.size) {
             val itemIndex = visible[n]
-            val bounds = holder.index.boundsOf(itemIndex)
+
+            if (drawOnlyTier && provider.hasPlaceholder(itemIndex)) {
+                // Not composed at all — the draw pass above renders it.
+                holder.drawOnly.add(itemIndex)
+                continue
+            }
+
             val nodeConstraints = Constraints.fixed(
-                width = bounds.width.roundToInt().coerceAtLeast(0),
-                height = bounds.height.roundToInt().coerceAtLeast(0),
+                width = holder.index.widthOf(itemIndex).roundToInt().coerceAtLeast(0),
+                height = holder.index.heightOf(itemIndex).roundToInt().coerceAtLeast(0),
             )
             // Nodes are placed at canvas coordinates. All pan/zoom lives in the
-            // layer transform above, in float precision, so rounding here can
-            // never make panning judder.
-            val position = IntOffset(bounds.left.roundToInt(), bounds.top.roundToInt())
+            // layer transform above, in float precision, so rounding here can never
+            // make panning judder.
+            val x = holder.index.leftOf(itemIndex).roundToInt()
+            val y = holder.index.topOf(itemIndex).roundToInt()
 
-            val measurables = subcompose(provider.key(itemIndex)) {
-                provider.Content(itemIndex, nodeScope)
-            }
+            val measurables = subcompose(
+                slotId = holder.keyOf(itemIndex),
+                content = holder.contentOf(itemIndex, provider, nodeScope),
+            )
             for (m in measurables.indices) {
-                placeables += measurables[m].measure(nodeConstraints)
-                positions += position
+                holder.addPlacement(measurables[m].measure(nodeConstraints), x, y)
             }
         }
 
         layout(viewportWidth, viewportHeight) {
-            for (n in placeables.indices) {
-                placeables[n].place(positions[n])
+            for (n in 0 until holder.placementCount) {
+                holder.placeableAt(n).place(IntOffset(holder.xAt(n), holder.yAt(n)))
             }
         }
     }
 }
 
 /**
- * Holds the spatial index across recompositions and rebuilds it when the declared
- * content changes. Rebuilding is O(nodes), so it deliberately happens in the
- * measure pass on provider identity change rather than on every recomposition.
+ * Per-canvas scratch space that survives recomposition.
+ *
+ * Everything here exists to keep the measure pass allocation-free: it runs on every
+ * frame of every pan, so a fresh `ArrayList` per frame is 60+ garbage lists a second
+ * at exactly the moment the frame budget is tightest.
  */
-internal class SpatialIndexHolder {
+internal class CanvasMeasureHolder {
     val index: SpatialIndex = SpatialIndex()
     val visible: IndexBuffer = IndexBuffer()
+
+    /** Visible nodes in the draw-only tier, consumed by the draw pass. */
+    val drawOnly: IndexBuffer = IndexBuffer()
+
     private var lastProvider: CanvasItemProvider? = null
+
+    /**
+     * Node keys, resolved once per rebuild rather than per frame. `subcompose`
+     * needs an `Any` slot id, so an `Int` key would box on every visible node on
+     * every frame.
+     */
+    private var keys: Array<Any?> = emptyArray()
+
+    /**
+     * Per-node content lambdas, cached so each slot keeps receiving the *same*
+     * lambda instance across frames.
+     *
+     * This is load-bearing, not a micro-optimisation. `SubcomposeLayout` compares
+     * the content lambda by identity and re-runs the slot's composition when it
+     * differs, so allocating `{ provider.Content(i, scope) }` inside the measure
+     * pass — which runs on every frame of every pan — recomposed every visible node
+     * on every frame. Measured at ~0.11ms per visible node per frame before this
+     * cache; see DEVELOPMENT_PLAN.md §6.3.
+     */
+    private var contents: Array<(@Composable () -> Unit)?> = emptyArray()
+
+    private var placeables: Array<Placeable?> = arrayOfNulls(64)
+    private var xs = IntArray(64)
+    private var ys = IntArray(64)
+
+    var placementCount: Int = 0
+        private set
 
     fun ensureBuilt(provider: CanvasItemProvider) {
         if (lastProvider !== provider) {
-            index.rebuild(provider.itemCount, provider::bounds)
+            index.rebuild(provider.itemCount) { provider.bounds(it) }
+            keys = Array(provider.itemCount) { provider.key(it) }
+            // The cached lambdas close over the previous provider, so they must go
+            // when it does — otherwise nodes would render stale content.
+            contents = arrayOfNulls(provider.itemCount)
             lastProvider = provider
         }
     }
+
+    fun keyOf(index: Int): Any = keys[index] ?: index
+
+    /** A stable content lambda for [index]. Created on first use, reused thereafter. */
+    fun contentOf(
+        index: Int,
+        provider: CanvasItemProvider,
+        scope: NodeScope,
+    ): @Composable () -> Unit {
+        contents[index]?.let { return it }
+        val content: @Composable () -> Unit = { provider.Content(index, scope) }
+        contents[index] = content
+        return content
+    }
+
+    fun beginPlacement(expected: Int) {
+        placementCount = 0
+        if (placeables.size < expected) {
+            placeables = arrayOfNulls(expected)
+            xs = IntArray(expected)
+            ys = IntArray(expected)
+        }
+    }
+
+    fun addPlacement(placeable: Placeable, x: Int, y: Int) {
+        if (placementCount == placeables.size) {
+            // A slot can emit more than one measurable, so the visible count is a
+            // lower bound rather than a cap.
+            placeables = placeables.copyOf(placementCount * 2)
+            xs = xs.copyOf(placementCount * 2)
+            ys = ys.copyOf(placementCount * 2)
+        }
+        placeables[placementCount] = placeable
+        xs[placementCount] = x
+        ys[placementCount] = y
+        placementCount++
+    }
+
+    fun placeableAt(slot: Int): Placeable = placeables[slot]!!
+    fun xAt(slot: Int): Int = xs[slot]
+    fun yAt(slot: Int): Int = ys[slot]
+
+    private var placeholderScope: MutableNodeDrawScope? = null
+
+    /** The single placeholder scope for this canvas, rebound to [delegate] per draw. */
+    fun placeholderScope(delegate: DrawScope): MutableNodeDrawScope {
+        val existing = placeholderScope
+        if (existing != null && existing.isDelegatingTo(delegate)) return existing
+        return MutableNodeDrawScope(delegate).also { placeholderScope = it }
+    }
 }
 
-private class NodeScopeImpl(private val state: CanvasState) : NodeScope {
+/**
+ * A [NodeDrawScope] whose geometry is moved from node to node during one draw pass,
+ * so drawing N placeholders allocates one scope rather than N.
+ */
+internal class MutableNodeDrawScope(
+    private val delegate: DrawScope,
+) : NodeDrawScope, DrawScope by delegate {
+
+    override var left: Float = 0f
+        private set
+    override var top: Float = 0f
+        private set
+    override var width: Float = 0f
+        private set
+    override var height: Float = 0f
+        private set
+
+    fun moveTo(left: Float, top: Float, width: Float, height: Float) {
+        this.left = left
+        this.top = top
+        this.width = width
+        this.height = height
+    }
+
+    fun isDelegatingTo(candidate: DrawScope): Boolean = delegate === candidate
+}
+
+private class NodeScopeImpl(
+    private val state: CanvasState,
+    private val lod: LodThresholds,
+) : NodeScope {
     override val zoom: Float get() = state.zoom
+
+    override val detail: NodeDetail
+        get() = if (state.zoom < lod.simplifiedBelow) NodeDetail.Simplified else NodeDetail.Full
 }

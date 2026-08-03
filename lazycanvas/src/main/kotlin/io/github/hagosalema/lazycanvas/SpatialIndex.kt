@@ -1,8 +1,10 @@
 package io.github.hagosalema.lazycanvas
 
 import androidx.compose.ui.geometry.Rect
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * A growable int list. Exists so the per-frame culling path never boxes an
@@ -37,58 +39,84 @@ internal class IndexBuffer(initialCapacity: Int = 64) {
 }
 
 /**
- * Uniform grid hash over canvas space: maps a viewport rect to the nodes that
- * might intersect it in time proportional to the *visible* count rather than the
- * total count.
+ * Uniform grid over canvas space: maps a viewport rect to the nodes that might
+ * intersect it in time proportional to the *visible* count rather than the total
+ * count.
  *
  * A grid was chosen over an R-tree deliberately. Nodes on a canvas are usually
  * scattered at broadly similar scales, which is the case a uniform grid handles
  * well, and a grid stays correct under mutation with far less code — an R-tree's
  * rebalancing is where spatial-index bugs live. If profiling later shows
- * pathological distributions (dense clusters plus vast empty space), the query
- * interface here is the seam an R-tree would slot into.
+ * pathological distributions, [query] is the seam an R-tree would slot into.
+ *
+ * ## Layout
+ *
+ * The grid is stored in compressed-sparse-row form over flat `IntArray`s
+ * ([cellOffsets] plus [cellItems]) rather than a `HashMap<Long, List<Int>>`. That
+ * matters because culling runs on every frame of every pan: a map keyed by packed
+ * cell coordinates boxes a `Long` on every lookup, so a query touching 40 cells
+ * allocated 40 objects per frame. CSR queries allocate nothing and walk
+ * contiguous memory.
  *
  * Two escape hatches keep worst cases bounded:
  * - A node spanning more than [MaxCellsPerItem] cells goes in an "oversized" list
- *   that every query checks, rather than being written into thousands of cells.
- * - A query covering more than [MaxQueryCells] cells falls back to a linear scan,
- *   which is cheaper than walking a huge, mostly-empty cell range.
+ *   that every query checks, instead of being written into thousands of cells.
+ * - Cell size adapts so the grid never exceeds [MaxCells] cells, however far apart
+ *   the content is spread. Sparse-but-huge scenes get coarser cells rather than
+ *   gigabytes of grid.
  */
 internal class SpatialIndex {
-
-    private val cells = HashMap<Long, IndexBuffer>()
-    private val oversized = IndexBuffer()
 
     /** Flat [left, top, right, bottom] per item, so queries never re-invoke user lambdas. */
     private var boundsData = FloatArray(0)
     private var itemCount = 0
+
     private var cellSize = 1f
+    private var gridWidth = 0
+    private var gridHeight = 0
+    /** Cell coordinate of the grid's left/top edge, so cell indices start at zero. */
+    private var originCellX = 0
+    private var originCellY = 0
+
+    /** CSR: item indices for cell `c` live in `cellItems[cellOffsets[c] until cellOffsets[c + 1]]`. */
+    private var cellOffsets = IntArray(1)
+    private var cellItems = IntArray(0)
+
+    private val oversized = IndexBuffer()
 
     /**
-     * Per-item stamp of the query that last visited it, so a node spanning
-     * several cells is only tested — and emitted — once. Cheaper than a hash set
-     * and allocation-free.
+     * Per-item stamp of the query that last visited it, so a node spanning several
+     * cells is tested — and emitted — once. Cheaper than a hash set, and
+     * allocation-free.
      */
     private var stamps = IntArray(0)
     private var generation = 0
 
     fun rebuild(itemCount: Int, boundsOf: (Int) -> Rect) {
         this.itemCount = itemCount
-        cells.clear()
         oversized.clear()
         generation = 0
 
-        if (boundsData.size < itemCount * 4) {
-            boundsData = FloatArray(itemCount * 4)
-        }
+        if (boundsData.size < itemCount * 4) boundsData = FloatArray(itemCount * 4)
         if (stamps.size < itemCount) {
             stamps = IntArray(itemCount)
         } else {
             stamps.fill(0, 0, itemCount)
         }
-        if (itemCount == 0) return
 
+        if (itemCount == 0) {
+            gridWidth = 0
+            gridHeight = 0
+            cellOffsets = IntArray(1)
+            return
+        }
+
+        var minLeft = Float.MAX_VALUE
+        var minTop = Float.MAX_VALUE
+        var maxRight = -Float.MAX_VALUE
+        var maxBottom = -Float.MAX_VALUE
         var extentSum = 0.0
+
         for (i in 0 until itemCount) {
             val rect = boundsOf(i)
             val base = i * 4
@@ -96,38 +124,91 @@ internal class SpatialIndex {
             boundsData[base + 1] = rect.top
             boundsData[base + 2] = rect.right
             boundsData[base + 3] = rect.bottom
+
+            if (rect.left < minLeft) minLeft = rect.left
+            if (rect.top < minTop) minTop = rect.top
+            if (rect.right > maxRight) maxRight = rect.right
+            if (rect.bottom > maxBottom) maxBottom = rect.bottom
             extentSum += max(rect.width, rect.height).toDouble()
         }
 
         // Cells sized around the typical node: small enough that a query touches
         // few nodes it doesn't need, large enough that one node spans few cells.
         val averageExtent = (extentSum / itemCount).toFloat()
-        cellSize = (averageExtent * 2f).coerceAtLeast(MinCellSize)
+        cellSize = max(averageExtent * 2f, MinCellSize)
 
+        val spanX = (maxRight - minLeft).coerceAtLeast(0f)
+        val spanY = (maxBottom - minTop).coerceAtLeast(0f)
+
+        // Widen cells until the grid fits in MaxCells. Solving for the scale factor
+        // directly avoids iterating, and the +1 guards the boundary cell.
+        val projected = (spanX / cellSize + 1.0) * (spanY / cellSize + 1.0)
+        if (projected > MaxCells) {
+            cellSize *= sqrt(projected / MaxCells).toFloat()
+        }
+
+        originCellX = floorDiv(minLeft)
+        originCellY = floorDiv(minTop)
+        gridWidth = (ceil(spanX / cellSize).toInt() + 1).coerceAtLeast(1)
+        gridHeight = (ceil(spanY / cellSize).toInt() + 1).coerceAtLeast(1)
+
+        val cellTotal = gridWidth * gridHeight
+        if (cellOffsets.size < cellTotal + 1) cellOffsets = IntArray(cellTotal + 1)
+        cellOffsets.fill(0, 0, cellTotal + 1)
+
+        // Pass 1: count insertions per cell (offset by one, so the prefix sum below
+        // lands each cell's start in cellOffsets[cell]).
+        var insertions = 0
         for (i in 0 until itemCount) {
             val base = i * 4
-            val minCellX = cellOf(boundsData[base])
-            val minCellY = cellOf(boundsData[base + 1])
-            val maxCellX = cellOf(boundsData[base + 2])
-            val maxCellY = cellOf(boundsData[base + 3])
+            val fromX = clampCellX(floorDiv(boundsData[base]))
+            val fromY = clampCellY(floorDiv(boundsData[base + 1]))
+            val toX = clampCellX(floorDiv(boundsData[base + 2]))
+            val toY = clampCellY(floorDiv(boundsData[base + 3]))
 
-            val spanX = (maxCellX - minCellX + 1).toLong()
-            val spanY = (maxCellY - minCellY + 1).toLong()
-            if (spanX * spanY > MaxCellsPerItem) {
+            val cells = (toX - fromX + 1).toLong() * (toY - fromY + 1).toLong()
+            if (cells > MaxCellsPerItem) {
                 oversized.add(i)
                 continue
             }
-            for (cx in minCellX..maxCellX) {
-                for (cy in minCellY..maxCellY) {
-                    cells.getOrPut(pack(cx, cy)) { IndexBuffer(8) }.add(i)
+            for (cx in fromX..toX) {
+                for (cy in fromY..toY) {
+                    cellOffsets[cellIndex(cx, cy) + 1]++
+                    insertions++
+                }
+            }
+        }
+
+        for (c in 0 until cellTotal) {
+            cellOffsets[c + 1] += cellOffsets[c]
+        }
+
+        // Pass 2: place item indices. `cursor` walks each cell's slice as it fills.
+        if (cellItems.size < insertions) cellItems = IntArray(insertions)
+        val cursor = cellOffsets.copyOf(cellTotal + 1)
+        for (i in 0 until itemCount) {
+            val base = i * 4
+            val fromX = clampCellX(floorDiv(boundsData[base]))
+            val fromY = clampCellY(floorDiv(boundsData[base + 1]))
+            val toX = clampCellX(floorDiv(boundsData[base + 2]))
+            val toY = clampCellY(floorDiv(boundsData[base + 3]))
+
+            val cells = (toX - fromX + 1).toLong() * (toY - fromY + 1).toLong()
+            if (cells > MaxCellsPerItem) continue
+            for (cx in fromX..toX) {
+                for (cy in fromY..toY) {
+                    val cell = cellIndex(cx, cy)
+                    cellItems[cursor[cell]++] = i
                 }
             }
         }
     }
 
     /**
-     * Fills [out] with the indices of nodes intersecting [rect], in ascending
-     * index order (which is declaration order, and therefore draw order).
+     * Fills [out] with the indices of nodes intersecting [rect], in ascending index
+     * order (which is declaration order, and therefore draw order).
+     *
+     * Allocates nothing.
      */
     fun query(rect: Rect, out: IndexBuffer) {
         out.clear()
@@ -135,26 +216,30 @@ internal class SpatialIndex {
 
         generation++
 
-        val minCellX = cellOf(rect.left)
-        val minCellY = cellOf(rect.top)
-        val maxCellX = cellOf(rect.right)
-        val maxCellY = cellOf(rect.bottom)
+        val fromX = clampCellX(floorDiv(rect.left))
+        val fromY = clampCellY(floorDiv(rect.top))
+        val toX = clampCellX(floorDiv(rect.right))
+        val toY = clampCellY(floorDiv(rect.bottom))
 
-        val cellsCovered =
-            (maxCellX - minCellX + 1).toLong() * (maxCellY - minCellY + 1).toLong()
+        val cellsCovered = (toX - fromX + 1).toLong() * (toY - fromY + 1).toLong()
 
-        if (cellsCovered > MaxQueryCells) {
+        // Walking cells only pays off while there are fewer cells than items;
+        // a zoomed-way-out viewport covers the whole grid, where scanning items
+        // directly is both simpler and faster.
+        if (cellsCovered > MaxQueryCells || cellsCovered > itemCount) {
             for (i in 0 until itemCount) {
                 if (intersects(i, rect)) out.add(i)
             }
             return
         }
 
-        for (cx in minCellX..maxCellX) {
-            for (cy in minCellY..maxCellY) {
-                val bucket = cells[pack(cx, cy)] ?: continue
-                for (n in 0 until bucket.size) {
-                    val i = bucket[n]
+        for (cx in fromX..toX) {
+            for (cy in fromY..toY) {
+                val cell = cellIndex(cx, cy)
+                var slot = cellOffsets[cell]
+                val end = cellOffsets[cell + 1]
+                while (slot < end) {
+                    val i = cellItems[slot++]
                     if (stamps[i] == generation) continue
                     stamps[i] = generation
                     if (intersects(i, rect)) out.add(i)
@@ -171,7 +256,7 @@ internal class SpatialIndex {
         out.sort()
     }
 
-    /** Cached canvas-space bounds of [index]. */
+    /** Cached canvas-space bounds of [index]. Allocates; prefer the accessors below on hot paths. */
     fun boundsOf(index: Int): Rect {
         val base = index * 4
         return Rect(
@@ -182,6 +267,11 @@ internal class SpatialIndex {
         )
     }
 
+    fun leftOf(index: Int): Float = boundsData[index * 4]
+    fun topOf(index: Int): Float = boundsData[index * 4 + 1]
+    fun widthOf(index: Int): Float = boundsData[index * 4 + 2] - boundsData[index * 4]
+    fun heightOf(index: Int): Float = boundsData[index * 4 + 3] - boundsData[index * 4 + 1]
+
     private fun intersects(index: Int, rect: Rect): Boolean {
         val base = index * 4
         return boundsData[base] < rect.right &&
@@ -190,15 +280,23 @@ internal class SpatialIndex {
             boundsData[base + 3] > rect.top
     }
 
-    private fun cellOf(coordinate: Float): Int = floor(coordinate / cellSize).toInt()
+    private fun floorDiv(coordinate: Float): Int = floor(coordinate / cellSize).toInt()
 
-    private fun pack(x: Int, y: Int): Long =
-        (x.toLong() shl 32) or (y.toLong() and 0xFFFFFFFFL)
+    private fun clampCellX(cell: Int): Int =
+        (cell - originCellX).coerceIn(0, (gridWidth - 1).coerceAtLeast(0))
+
+    private fun clampCellY(cell: Int): Int =
+        (cell - originCellY).coerceIn(0, (gridHeight - 1).coerceAtLeast(0))
+
+    private fun cellIndex(x: Int, y: Int): Int = y * gridWidth + x
 
     internal companion object {
         /** Guards against a degenerate cell size when every node is tiny. */
         const val MinCellSize: Float = 1f
         const val MaxCellsPerItem: Long = 64
         const val MaxQueryCells: Long = 4096
+
+        /** Grid memory ceiling: two ints per cell, so ~2MB at this bound. */
+        const val MaxCells: Double = 262_144.0
     }
 }

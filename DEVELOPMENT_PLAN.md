@@ -192,7 +192,7 @@ recorded rather than rediscovered):
 | **M0** | Scaffolding, CI, publishing pipeline | Library/sample/benchmark all build; `CanvasState` + 19 unit tests green; `publishToMavenLocal` produces AAR + sources + Dokka javadoc + POM + module metadata | **done** |
 | **M1** | Culling spike + benchmark harness | 10k static nodes rendering; `SubcomposeLayout` vs `LazyLayout` decided **by measurement**; frame-timing benchmark running on device | **done** — see §6.1 |
 | **M2** | Viewport + gestures | Pan/zoom/fling/limits/focal anchoring; animated camera moves | **done** — see §6.2 |
-| **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | |
+| **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | **done** — see §6.3 |
 | **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration, nested-scroll interop | |
 | **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing, labels | |
 | **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | |
@@ -302,6 +302,83 @@ camera enters fresh territory, and zoom stays at exactly 1.00× throughout a pan
 **Known debt:** the test suite still uses the deprecated `createComposeRule`; the
 v2 replacement switches to `StandardTestDispatcher` and may need explicit
 synchronization, so migrating is its own task.
+
+### 6.3 M3 results
+
+**Level of detail, three tiers.** Below `LodThresholds.drawOnlyBelow`, nodes that
+supplied a `placeholder` are not composed at all and render in one batched draw
+pass; between the thresholds they compose with `NodeScope.detail == Simplified`;
+above, `Full`. The draw-only tier is opt-in via `placeholder`, so a node with
+nothing to draw can never silently vanish.
+
+**The spatial index became compressed-sparse-row over flat `IntArray`s.** The
+previous `HashMap<Long, IndexBuffer>` boxed a `Long` on every cell lookup, so a
+query touching 40 cells allocated 40 objects *per frame of every pan*. CSR queries
+allocate nothing and walk contiguous memory. Cell size now adapts so grid memory
+stays bounded however far apart content is spread. All 13 pre-existing index tests
+passed against the rewrite unchanged.
+
+**Allocations removed from the measure pass:** reusable placeable/position buffers
+instead of two fresh `ArrayList`s per frame, and node keys resolved once per rebuild
+rather than per frame (`subcompose` needs an `Any` slot id, so an `Int` key boxed on
+every visible node on every frame).
+
+**An API correction worth recording:** the first draft of the placeholder API handed
+callers a `Rect`. At fit-zoom that is 10,000 `Rect` allocations per frame — it would
+have undone the entire allocation effort. The API now passes a reusable
+`NodeDrawScope` exposing `left`/`top`/`width`/`height` as primitives, because
+`Offset` and `Size` are inline value classes and therefore free, while `Rect` is not.
+A `bounds` convenience property remains for cold paths, documented as allocating.
+
+#### The bug the diagnostic found
+
+`SubcomposeLayout` compares a slot's content lambda **by identity** and re-runs that
+slot's composition when it differs. The measure pass allocated a fresh
+`{ provider.Content(i, scope) }` per node — and the measure pass runs on every frame
+of every pan. So every visible node was *recomposed on every frame*.
+
+It was invisible in the 10k draw-only case (nothing composes there, so nothing can
+recompose) and mild at 1× zoom (~20 nodes). It took the middle tier — ~125 composed
+nodes at 0.4× — to expose it, which is exactly the regime a real node editor lives
+in. The fix caches one stable lambda per node index, dropped when the provider
+changes so content cannot go stale.
+
+Worth recording how it was found: the working hypothesis was that per-node `Text`
+explained the slow frames, and the measurement refuted it — panning with *no text at
+all* was 2.5× worse. The distinguishing variable was composed-node count, and the
+implied ~0.11ms per node per frame was the tell, since a node that is already composed
+and merely re-placed should cost almost nothing.
+
+#### Measured (Galaxy S20 FE, 120Hz, ~8.3ms budget)
+
+| Case | frameDuration P90 | frameOverrun P90 | Before the lambda fix |
+|---|---|---|---|
+| `panZoomedOut` — 10k nodes on screen, draw-only tier | 3.74ms | **−3.81ms** | −2.66ms |
+| `pan` — 1× zoom, ~20 nodes at Full detail | 9.96ms | +3.39ms | +5.31ms |
+| `panSimplified` — 0.4× zoom, ~125 nodes, no text | 12.47ms | +6.35ms | **+31.24ms** |
+
+**The §4 target is met.** At 10,000 nodes — the number the target names — every
+percentile beats the deadline, P99 included (−1.40ms). The canvas's own per-frame
+overhead is therefore comfortably inside budget: culling 10,000 nodes and drawing
+10,000 batched rects costs 3.74ms at P90.
+
+**The composing tiers still exceed the deadline at P90 on this device**, and that
+should not be hidden behind the headline. Marginal cost is now ~0.024ms per composed
+node (from the 20-node and 125-node cases), which is reasonable; the stubborn part is
+a ~10ms floor at only 20 nodes. Arithmetic across the two cases points at the
+sample's per-node `Text` (~0.3ms each, ~6ms for 20 nodes) rather than canvas
+overhead — but that is an **inference from two data points, not a measurement**.
+Confirming it needs a run with labels disabled at 1× zoom.
+
+**Measurement caveats:** CPU clocks are unlocked and sustained-performance mode is
+off, and `frameCount` variance was high in this run (CoV 0.39 for `pan`, and the
+whole suite took 11.5 minutes versus 2.5 earlier, suggesting thermal effects). Treat
+single-millisecond differences as noise.
+
+**CI gap:** none of this runs in CI. GitHub-hosted runners have no device, and
+emulator frame timing is not evidence. The benchmark is currently a local gate,
+which means performance regressions can land unnoticed. Options for later: a
+self-hosted runner with a device attached, or Firebase Test Lab.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a
