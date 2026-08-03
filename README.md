@@ -2,9 +2,10 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M0 — scaffolding.** Not published yet. Today the repo contains the
-> camera/coordinate core (`CanvasState`) and a working build, test, and publish
-> pipeline. The `LazyCanvas` composable itself lands in M1. See
+> **Status: M1 — culling core.** Not published yet. `LazyCanvas` composes only
+> the nodes intersecting the viewport, verified host-side against 10,000 declared
+> nodes. Gestures still live in the sample rather than the library (M2), and
+> level-of-detail (M3), selection (M4), and edges (M5) are not built yet. See
 > [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md).
 
 ## Why
@@ -31,6 +32,31 @@ LazyCanvas is built around that one problem:
 
 The performance claim is meant literally and is tracked by a benchmark suite in
 CI, not asserted in a README.
+
+## Usage
+
+```kotlin
+val state = rememberCanvasState(zoomRange = 0.05f..4f)
+
+LazyCanvas(modifier = Modifier.fillMaxSize(), state = state) {
+    nodes(
+        items = graph.nodes,
+        bounds = { Rect(it.x, it.y, it.x + it.width, it.y + it.height) },
+        key = { it.id },
+    ) { node ->
+        // Only composed while this node intersects the viewport.
+        NodeCard(node)
+    }
+}
+```
+
+Nodes declare their canvas-space bounds up front. That's what makes culling
+possible without measuring: the canvas decides what to compose by intersecting
+rects. It costs nothing in practice, because a node's position and size are
+already application state — that's exactly what dragging a node mutates.
+
+Inside a node, `zoom` is available for content that should change with
+magnification (labels, detail, counter-scaled handles).
 
 ## Two coordinate spaces
 

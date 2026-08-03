@@ -25,6 +25,12 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    testOptions {
+        // Required by Robolectric, which runs the Compose UI tests host-side so
+        // culling behaviour is verified in CI without a device.
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 // AGP 9 compiles Kotlin itself, but the KGP `kotlin` extension is still the
@@ -54,6 +60,10 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    testImplementation(libs.androidx.test.ext.junit)
+    testImplementation(libs.robolectric)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
 
 mavenPublishing {

@@ -3,7 +3,8 @@ package io.github.hagosalema.lazycanvas.sample
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,47 +18,129 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import io.github.hagosalema.lazycanvas.CanvasState
-import io.github.hagosalema.lazycanvas.canvasViewport
+import io.github.hagosalema.lazycanvas.ExperimentalLazyCanvasApi
+import io.github.hagosalema.lazycanvas.LazyCanvas
+import io.github.hagosalema.lazycanvas.LazyCanvasScope
+import io.github.hagosalema.lazycanvas.LazyLayoutCanvas
+import io.github.hagosalema.lazycanvas.NodeScope
 import io.github.hagosalema.lazycanvas.rememberCanvasState
-import kotlin.math.ceil
-import kotlin.math.floor
+
+/** Which implementation to exercise. The benchmark selects this via intent extra. */
+private const val ExtraImplementation = "impl"
+private const val ImplLazyLayout = "lazylayout"
+
+private const val GridSide = 100
+private const val NodeCount = GridSide * GridSide
+private const val Pitch = 220f
+private const val NodeExtent = 160f
+
+/** Canvas-space bounds of the whole scene, for zoom-to-fit. */
+private val SceneBounds = Rect(
+    left = 0f,
+    top = 0f,
+    right = (GridSide - 1) * Pitch + NodeExtent,
+    bottom = (GridSide - 1) * Pitch + NodeExtent,
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val startWithLazyLayout =
+            intent?.getStringExtra(ExtraImplementation) == ImplLazyLayout
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    CoordinateSpaceDemo()
+                    CanvasStressDemo(startWithLazyLayout = startWithLazyLayout)
                 }
             }
         }
     }
 }
 
+private data class DemoNode(
+    val id: Int,
+    val x: Float,
+    val y: Float,
+    val color: Color,
+)
+
+private fun buildNodes(): List<DemoNode> = List(NodeCount) { index ->
+    val row = index / GridSide
+    val column = index % GridSide
+    DemoNode(
+        id = index,
+        x = column * Pitch,
+        y = row * Pitch,
+        // Deterministic colour so screenshots and traces are comparable run to run.
+        color = Color(
+            red = 0.25f + 0.5f * (column.toFloat() / GridSide),
+            green = 0.35f + 0.4f * (row.toFloat() / GridSide),
+            blue = 0.6f,
+            alpha = 1f,
+        ),
+    )
+}
+
 /**
- * M0 smoke test for [CanvasState]'s coordinate math: three fixed canvas-space
- * boxes plus a 100-unit grid, drawn by converting canvas coordinates to viewport
- * coordinates. Pan and zoom are wired here in the sample rather than in the
- * library — real gesture handling is M2.
+ * 10,000 nodes on one canvas, switchable between the two M1 implementations.
+ *
+ * Pan and zoom are wired here rather than in the library on purpose: gesture
+ * handling is M2. This screen exists to prove culling works and to give the
+ * macrobenchmark something to drag.
  */
+@OptIn(ExperimentalLazyCanvasApi::class)
 @Composable
-private fun CoordinateSpaceDemo() {
-    val state = rememberCanvasState(initialZoom = 1f)
+private fun CanvasStressDemo(startWithLazyLayout: Boolean) {
+    val nodes = remember { buildNodes() }
+    val state = rememberCanvasState(initialZoom = 1f, zoomRange = 0.02f..4f)
+    var useLazyLayout by remember { mutableStateOf(startWithLazyLayout) }
+
+    val declareContent: LazyCanvasScope.() -> Unit = {
+        nodes(
+            items = nodes,
+            bounds = { Rect(it.x, it.y, it.x + NodeExtent, it.y + NodeExtent) },
+            key = { it.id },
+        ) { node ->
+            NodeCard(node)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "$NodeCount nodes · ${"%.2f".format(state.zoom)}×",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = { useLazyLayout = !useLazyLayout }) {
+                Text(if (useLazyLayout) "LazyLayout" else "Subcompose")
+            }
+            Button(onClick = { state.zoomToFit(SceneBounds, padding = 24f) }) {
+                Text("Fit")
+            }
+        }
+
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .canvasViewport(state)
                 .pointerInput(Unit) {
                     detectTransformGestures { centroid, pan, zoomChange, _ ->
                         state.pan(pan)
@@ -65,83 +148,41 @@ private fun CoordinateSpaceDemo() {
                     }
                 },
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCanvasGrid(state, spacing = 100f)
-                DemoContent.boxes.forEach { (bounds, color) ->
-                    val onScreen = state.canvasToViewport(bounds)
-                    drawRect(
-                        color = color,
-                        topLeft = onScreen.topLeft,
-                        size = onScreen.size,
-                    )
-                }
-            }
-        }
-
-        Column(modifier = Modifier.padding(16.dp)) {
-            val visible = state.visibleCanvasRect
-            Text("zoom  ${"%.2f".format(state.zoom)}×", style = MaterialTheme.typography.bodyMedium)
-            Text(
-                "offset  ${"%.1f".format(state.offset.x)}, ${"%.1f".format(state.offset.y)}",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Text(
-                "visible canvas  ${"%.0f".format(visible.width)} × ${"%.0f".format(visible.height)}",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Row(
-                modifier = Modifier.padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(onClick = { state.zoomToFit(DemoContent.bounds, padding = 32f) }) {
-                    Text("Fit all")
-                }
-                Button(onClick = { state.snapTo(Offset.Zero, zoom = 1f) }) {
-                    Text("Reset")
-                }
+            if (useLazyLayout) {
+                LazyLayoutCanvas(
+                    modifier = Modifier.fillMaxSize(),
+                    state = state,
+                    content = declareContent,
+                )
+            } else {
+                LazyCanvas(
+                    modifier = Modifier.fillMaxSize(),
+                    state = state,
+                    content = declareContent,
+                )
             }
         }
     }
 }
 
-private object DemoContent {
-    val boxes: List<Pair<Rect, Color>> = listOf(
-        Rect(0f, 0f, 200f, 120f) to Color(0xFF3F72AF),
-        Rect(600f, 380f, 900f, 560f) to Color(0xFFDD7373),
-        Rect(-400f, 500f, -150f, 700f) to Color(0xFF6C9A8B),
-    )
-
-    /** Canvas-space bounding box of everything in [boxes]. */
-    val bounds: Rect = boxes
-        .map { it.first }
-        .reduce { acc, rect -> acc.expandToInclude(rect) }
-
-    private fun Rect.expandToInclude(other: Rect): Rect = Rect(
-        left = minOf(left, other.left),
-        top = minOf(top, other.top),
-        right = maxOf(right, other.right),
-        bottom = maxOf(bottom, other.bottom),
-    )
-}
-
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawCanvasGrid(
-    state: CanvasState,
-    spacing: Float,
-) {
-    val visible = state.visibleCanvasRect
-    if (visible.width <= 0f) return
-
-    val gridColor = Color(0x22000000)
-    var x = floor(visible.left / spacing) * spacing
-    while (x <= ceil(visible.right / spacing) * spacing) {
-        val screenX = state.canvasToViewport(Offset(x, 0f)).x
-        drawLine(gridColor, Offset(screenX, 0f), Offset(screenX, size.height))
-        x += spacing
-    }
-    var y = floor(visible.top / spacing) * spacing
-    while (y <= ceil(visible.bottom / spacing) * spacing) {
-        val screenY = state.canvasToViewport(Offset(0f, y)).y
-        drawLine(gridColor, Offset(0f, screenY), Offset(size.width, screenY))
-        y += spacing
+@Composable
+private fun NodeScope.NodeCard(node: DemoNode) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(node.color)
+            .border(1.dp, Color.White.copy(alpha = 0.35f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Reading zoom here means labels recompose on zoom — deliberate, and a
+        // preview of the level-of-detail work in M3.
+        if (zoom > 0.5f) {
+            Text(
+                text = node.id.toString(),
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
     }
 }
