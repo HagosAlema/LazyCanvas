@@ -48,6 +48,7 @@ class CanvasFrameBenchmark {
                     setClassName(SamplePackage, SampleActivity)
                 },
             )
+            device.findObject(By.text("Lock"))?.click()
             device.findObject(By.text("Fit"))?.click()
             device.waitForIdle()
         },
@@ -83,6 +84,7 @@ class CanvasFrameBenchmark {
                     setClassName(SamplePackage, SampleActivity)
                 },
             )
+            device.findObject(By.text("Lock"))?.click()
             device.findObject(By.text("Mid"))?.click()
             device.waitForIdle()
         },
@@ -115,6 +117,10 @@ class CanvasFrameBenchmark {
                     setClassName(SamplePackage, SampleActivity)
                 },
             )
+            // Node dragging would win over camera panning for any swipe starting on
+            // a node, which would measure the wrong thing entirely.
+            device.findObject(By.text("Lock"))?.click()
+            device.waitForIdle()
         },
     ) {
         val width = device.displayWidth

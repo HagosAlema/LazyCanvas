@@ -1,12 +1,20 @@
 package io.github.hagosalema.lazycanvas
 
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.SubcomposeLayout
@@ -25,6 +33,9 @@ import kotlin.math.roundToInt
 private const val MaxRetainedSlots = 32
 
 private val TopLeftOrigin = TransformOrigin(0f, 0f)
+
+/** Neutral blue, so the marquee reads as a system affordance rather than brand colour. */
+private val DefaultMarqueeColor = Color(0xFF3F72AF)
 
 /**
  * A virtualized, infinitely pannable and zoomable canvas.
@@ -61,6 +72,17 @@ private val TopLeftOrigin = TransformOrigin(0f, 0f)
  *   Turn off to drive the camera exclusively from code, or to supply your own input
  *   handling via [Modifier.canvasGestures].
  * @param lod zoom levels at which nodes drop to cheaper rendering.
+ * @param selection which nodes are selected. Supplying it enables tap-to-select and,
+ *   with [dragMode], marquee selection. Nodes read [NodeScope.isSelected].
+ * @param dragMode what a one-finger drag on empty canvas does.
+ * @param onNodeDrag called while a node is dragged, with the canvas-space delta and
+ *   the keys being moved — the whole selection when the dragged node is part of it.
+ *   The canvas does **not** own node positions: it reports the delta and you update
+ *   your own state, which is the only design that works when bounds come from your
+ *   data. Supplying this is what enables node dragging.
+ * @param onNodeDragEnd called once when a node drag finishes, for committing an undo
+ *   step or persisting positions.
+ * @param marqueeColor colour of the marquee rectangle.
  * @param content node declarations. Re-evaluated when the caller recomposes.
  */
 @Composable
@@ -69,20 +91,65 @@ public fun LazyCanvas(
     state: CanvasState = rememberCanvasState(),
     gesturesEnabled: Boolean = true,
     lod: LodThresholds = LodThresholds(),
+    selection: SelectionState? = null,
+    dragMode: CanvasDragMode = CanvasDragMode.Pan,
+    onNodeDrag: ((keys: Set<Any>, canvasDelta: Offset) -> Unit)? = null,
+    onNodeDragEnd: (() -> Unit)? = null,
+    marqueeColor: Color = DefaultMarqueeColor,
     content: LazyCanvasScope.() -> Unit,
 ) {
     val provider = CanvasItemProvider(LazyCanvasScopeImpl().apply(content).intervals)
     val holder = remember { CanvasMeasureHolder() }
-    val nodeScope = remember(state, lod) { NodeScopeImpl(state, lod) }
     val subcomposeState = remember {
         SubcomposeLayoutState(SubcomposeSlotReusePolicy(MaxRetainedSlots))
+    }
+    val marquee = remember { MarqueeState() }
+
+    // These are pointerInput keys, so they must be stable across recompositions:
+    // a new identity restarts the gesture coroutine and drops the gesture in flight.
+    // The caller's callbacks and drag mode change every recomposition, so they are
+    // read through rememberUpdatedState rather than captured.
+    val latestDragMode by rememberUpdatedState(dragMode)
+    val latestOnNodeDrag by rememberUpdatedState(onNodeDrag)
+    val latestOnNodeDragEnd by rememberUpdatedState(onNodeDragEnd)
+
+    val interactions = remember(state, holder, selection, marquee) {
+        CanvasInteractions(
+            hitTest = { point -> holder.index.topmostAt(point.x, point.y) },
+            keyOf = { index -> holder.keyOf(index) },
+            keysIn = { rect -> holder.keysIn(rect) },
+            selection = selection,
+            marquee = marquee,
+            dragMode = { latestDragMode },
+            onNodeDrag = { latestOnNodeDrag },
+            onNodeDragEnd = { latestOnNodeDragEnd },
+        )
+    }
+    val flingSpec = remember {
+        exponentialDecay<Offset>(
+            frictionMultiplier = CanvasGestureDefaults.FlingFriction,
+            absVelocityThreshold = CanvasGestureDefaults.FlingVelocityThreshold,
+        )
+    }
+
+    // One scope per node rather than one shared instance, because isSelected is
+    // per-node: a shared mutable scope would report whichever node was composed last.
+    val makeContent: (Int) -> @Composable () -> Unit = { index ->
+        val scope = NodeScopeImpl(state, lod, holder.keyOf(index), selection)
+        val nodeContent: @Composable () -> Unit = { provider.Content(index, scope) }
+        nodeContent
     }
 
     SubcomposeLayout(
         state = subcomposeState,
         modifier = modifier
             .clipToBounds()
-            .canvasGestures(state, enabled = gesturesEnabled)
+            .canvasInput(
+                state = state,
+                enabled = gesturesEnabled,
+                flingSpec = flingSpec,
+                interactions = interactions,
+            )
             .graphicsLayer {
                 // Reading camera state here defers pan/zoom to the layer phase: no
                 // recomposition, and no re-layout of node content.
@@ -111,6 +178,26 @@ public fun LazyCanvas(
                     )
                     provider.drawPlaceholder(scope, itemIndex)
                 }
+            }
+            // On top of the nodes, and inside the camera transform so the rectangle
+            // tracks the content it is selecting.
+            .drawWithContent {
+                drawContent()
+                val rect = marquee.rect ?: return@drawWithContent
+                // Stroke width is divided by zoom so the outline stays one physical
+                // pixel wide however far in or out the camera is.
+                val strokeWidth = 1.5f / state.zoom
+                drawRect(
+                    color = marqueeColor.copy(alpha = 0.15f),
+                    topLeft = rect.topLeft,
+                    size = rect.size,
+                )
+                drawRect(
+                    color = marqueeColor,
+                    topLeft = rect.topLeft,
+                    size = rect.size,
+                    style = Stroke(width = strokeWidth),
+                )
             },
     ) { constraints ->
         require(constraints.hasBoundedWidth && constraints.hasBoundedHeight) {
@@ -154,7 +241,7 @@ public fun LazyCanvas(
 
             val measurables = subcompose(
                 slotId = holder.keyOf(itemIndex),
-                content = holder.contentOf(itemIndex, provider, nodeScope),
+                content = holder.contentOf(itemIndex, makeContent),
             )
             for (m in measurables.indices) {
                 holder.addPlacement(measurables[m].measure(nodeConstraints), x, y)
@@ -226,15 +313,16 @@ internal class CanvasMeasureHolder {
     fun keyOf(index: Int): Any = keys[index] ?: index
 
     /** A stable content lambda for [index]. Created on first use, reused thereafter. */
-    fun contentOf(
-        index: Int,
-        provider: CanvasItemProvider,
-        scope: NodeScope,
-    ): @Composable () -> Unit {
+    fun contentOf(index: Int, factory: (Int) -> @Composable () -> Unit): @Composable () -> Unit {
         contents[index]?.let { return it }
-        val content: @Composable () -> Unit = { provider.Content(index, scope) }
-        contents[index] = content
-        return content
+        return factory(index).also { contents[index] = it }
+    }
+
+    /** Keys of every node intersecting [rect]. Used to resolve a completed marquee. */
+    fun keysIn(rect: Rect): List<Any> {
+        val hits = IndexBuffer()
+        index.query(rect, hits)
+        return List(hits.size) { keyOf(hits[it]) }
     }
 
     fun beginPlacement(expected: Int) {
@@ -304,9 +392,13 @@ internal class MutableNodeDrawScope(
 private class NodeScopeImpl(
     private val state: CanvasState,
     private val lod: LodThresholds,
+    private val key: Any,
+    private val selection: SelectionState?,
 ) : NodeScope {
     override val zoom: Float get() = state.zoom
 
     override val detail: NodeDetail
         get() = if (state.zoom < lod.simplifiedBelow) NodeDetail.Simplified else NodeDetail.Full
+
+    override val isSelected: Boolean get() = selection?.isSelected(key) ?: false
 }

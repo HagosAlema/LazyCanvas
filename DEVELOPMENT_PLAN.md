@@ -193,7 +193,7 @@ recorded rather than rediscovered):
 | **M1** | Culling spike + benchmark harness | 10k static nodes rendering; `SubcomposeLayout` vs `LazyLayout` decided **by measurement**; frame-timing benchmark running on device | **done** — see §6.1 |
 | **M2** | Viewport + gestures | Pan/zoom/fling/limits/focal anchoring; animated camera moves | **done** — see §6.2 |
 | **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | **done** — see §6.3 |
-| **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration, nested-scroll interop | |
+| **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration | **done** — see §6.4. Nested-scroll interop deferred |
 | **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing, labels | |
 | **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | |
 | **M7** | Docs + samples | Node editor, whiteboard, mind-map samples; Dokka site; README with GIFs | |
@@ -379,6 +379,93 @@ single-millisecond differences as noise.
 emulator frame timing is not evidence. The benchmark is currently a local gate,
 which means performance regressions can land unnoticed. Options for later: a
 self-hosted runner with a device attached, or Firebase Test Lab.
+
+### 6.4 M4 results
+
+**Selection** is keyed by node key, not index, because indices shift when the caller
+inserts or reorders items and a selection that silently jumps to other nodes is worse
+than none. Nodes read `NodeScope.isSelected`, which required one scope object per node
+rather than one shared instance — a shared mutable scope would report whichever node
+composed last.
+
+**Node dragging reports deltas; it does not own positions.** `onNodeDrag(keys, delta)`
+hands back a canvas-space delta and the caller updates their own data. That is the only
+arrangement that works when bounds come from caller lambdas, and it keeps the canvas
+out of the business of owning application state. Dragging a selected node moves the
+whole selection; dragging an unselected one selects just it first.
+
+**Arbitration**, decided once when the pointer passes touch slop:
+
+| Gesture | Outcome |
+|---|---|
+| One finger, starting on a node, `onNodeDrag` supplied | moves the node(s) |
+| One finger, starting on a node, no `onNodeDrag` | pans the camera |
+| One finger on empty canvas, `dragMode = Pan` | pans the camera |
+| One finger on empty canvas, `dragMode = Marquee` | draws a marquee, selects what it touches |
+| Two fingers, anywhere | always the camera — pinching while dragging a node is nobody's intent |
+| Tap | selects the node under it, or clears the selection |
+
+**One gesture loop owns everything, taps included.** The obvious structure — a
+`detectTapGestures` modifier beside the drag modifier — did not work: with both on the
+canvas node, the tap detector never received its down, and swapping which one was
+inner changed nothing. A single loop is also the right shape, since deciding between
+"drag a node", "pan the camera" and "draw a marquee" needs one place that sees the
+whole gesture. Taps are therefore detected as "gesture that never passed touch slop",
+and double-taps by comparing pointer uptimes.
+
+**Two bugs worth recording:**
+
+1. `pointerInput` keys must be stable. `interactions` and `flingSpec` were being
+   rebuilt every recomposition, which restarts the gesture coroutine and silently
+   drops the gesture in flight. Callbacks and drag mode are now read through
+   `rememberUpdatedState` so the key object itself can stay stable.
+2. The double-tap baseline started at `0L`, and pointer uptimes start near zero on
+   some devices and under Robolectric — so the *first* tap looked like the second half
+   of a double tap and fired a stray zoom. Now a `Long.MIN_VALUE` sentinel, checked
+   before the subtraction to avoid overflow.
+
+**A benchmark correctness fix:** once the sample gained node dragging, its swipes
+started dragging nodes instead of panning, so the frame benchmark was measuring the
+wrong workload. The sample gained a "Lock" toggle that disables node dragging, and
+every pan benchmark now presses it during setup. Worth noting as a general hazard:
+a benchmark can keep reporting healthy numbers for a workload it is no longer running.
+
+**Verified on device** (Galaxy S20 FE), not just in tests: tapping a node shows
+"1 selected" and a white border, dragging moves that node out of its grid slot, and
+the camera stays at 1.00× throughout.
+
+#### Unresolved: the M4 benchmark run regressed at high percentiles
+
+| Case | frameOverrun P50 | P90 | P95 | M3 P90 |
+|---|---|---|---|---|
+| `panZoomedOut` | −3.61 | **+16.38** | +22.95 | −3.81 |
+| `pan` | −0.75 | +7.87 | +11.86 | +3.39 |
+| `panSimplified` | +2.38 | +10.24 | +53.56 | +6.35 |
+
+P50 is essentially unchanged and still beats the deadline zoomed out, but the tail
+blew up. That shape — healthy median, exploding P90–P99, a P95 of 53ms in one case —
+looks like thermal throttling or background interference rather than a systematic
+per-frame cost, and the device had been running benchmarks back-to-back on charge.
+Against that, M4 did add work to the draw path (a `drawWithContent` pass for the
+marquee) and to composition (`isSelected` subscribes each visible node to the
+selection map), so a real regression cannot be ruled out from one noisy run.
+
+**This is explicitly unresolved.** Distinguishing the two needs a controlled re-run:
+cooled device, locked clocks, nothing else installed or running. Until then the M3
+numbers stand as the last trustworthy measurement, and the performance claim should
+not be restated on the basis of this run. It is also a second argument for getting
+benchmarks onto dedicated hardware rather than a phone that happens to be plugged in.
+
+**Known limitation:** a dragged node draws in declaration order, so it can slide
+*behind* later nodes. Editors normally bring the dragged or selected node to the
+front; that needs per-node z-order control, which is not built.
+
+**Deferred: nested-scroll interop.** Making the canvas cooperate with a scrollable
+parent means implementing a `NestedScrollConnection` and deciding when the canvas
+should hand back an unconsumed pan — a design question in its own right (does a canvas
+inside a vertical scroller ever release the gesture, and on which axis?). Shipping it
+half-considered would bake in the wrong answer, so it is its own task rather than a
+tail-end of M4.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a

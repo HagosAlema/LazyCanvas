@@ -35,6 +35,12 @@ public interface NodeScope {
 
     /** How much detail to render at the current [zoom]. */
     public val detail: NodeDetail
+
+    /**
+     * Whether this node is in the canvas's [SelectionState]. Always false when the
+     * canvas was given no selection.
+     */
+    public val isSelected: Boolean
 }
 
 /**

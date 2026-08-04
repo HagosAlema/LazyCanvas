@@ -17,8 +17,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -27,11 +31,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.github.hagosalema.lazycanvas.CanvasDragMode
 import io.github.hagosalema.lazycanvas.LazyCanvas
 import io.github.hagosalema.lazycanvas.LazyCanvasScope
 import io.github.hagosalema.lazycanvas.NodeDetail
 import io.github.hagosalema.lazycanvas.NodeScope
 import io.github.hagosalema.lazycanvas.rememberCanvasState
+import io.github.hagosalema.lazycanvas.rememberSelectionState
 import kotlinx.coroutines.launch
 
 private const val GridSide = 100
@@ -85,16 +91,21 @@ private fun buildNodes(): List<DemoNode> = List(NodeCount) { index ->
 }
 
 /**
- * 10,000 nodes on one canvas, switchable between the two M1 implementations.
- *
- * Pan and zoom are wired here rather than in the library on purpose: gesture
- * handling is M2. This screen exists to prove culling works and to give the
- * macrobenchmark something to drag.
+ * 10,000 nodes on one canvas: culling, level-of-detail, gestures, selection, and
+ * node dragging, all driven by the library. Also the workload the macrobenchmark
+ * measures.
  */
 @Composable
 private fun CanvasStressDemo() {
-    val nodes = remember { buildNodes() }
+    // A snapshot list so dragging a node re-measures the canvas. Node ids are also
+    // their indices, which keeps the drag callback O(1).
+    val nodes = remember { buildNodes().toMutableStateList() }
     val state = rememberCanvasState(initialZoom = 1f, zoomRange = 0.02f..4f)
+    val selection = rememberSelectionState()
+    var dragMode by remember { mutableStateOf(CanvasDragMode.Pan) }
+    // Lets the benchmark measure camera panning: with node dragging live, a swipe
+    // that happens to start on a node moves the node instead of the camera.
+    var nodeDragEnabled by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
 
     val declareContent: LazyCanvasScope.() -> Unit = {
@@ -118,18 +129,20 @@ private fun CanvasStressDemo() {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // Status on its own line: with four buttons beside it, a weighted Text gets
+        // squeezed to a single character per line.
+        Text(
+            text = "$NodeCount nodes · ${"%.2f".format(state.zoom)}× · ${selection.size} selected",
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "$NodeCount nodes · ${"%.2f".format(state.zoom)}×",
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.weight(1f),
-            )
             Button(onClick = { scope.launch { state.animateZoomToFit(SceneBounds, padding = 24f) } }) {
                 Text("Fit")
             }
@@ -141,6 +154,20 @@ private fun CanvasStressDemo() {
             Button(onClick = { state.snapTo(Offset.Zero, zoom = 0.4f) }) {
                 Text("Mid")
             }
+            Button(
+                onClick = {
+                    dragMode = if (dragMode == CanvasDragMode.Pan) {
+                        CanvasDragMode.Marquee
+                    } else {
+                        CanvasDragMode.Pan
+                    }
+                },
+            ) {
+                Text(if (dragMode == CanvasDragMode.Pan) "Pan" else "Select")
+            }
+            Button(onClick = { nodeDragEnabled = !nodeDragEnabled }) {
+                Text(if (nodeDragEnabled) "Lock" else "Free")
+            }
         }
 
         // Pan, pinch, fling, double-tap zoom, and wheel zoom all come from the
@@ -150,6 +177,17 @@ private fun CanvasStressDemo() {
                 .weight(1f)
                 .fillMaxWidth(),
             state = state,
+            selection = selection,
+            dragMode = dragMode,
+            // The canvas reports the delta; the app owns node positions. That is the
+            // only arrangement that works when bounds come from app data.
+            onNodeDrag = if (!nodeDragEnabled) null else { keys, delta ->
+                keys.forEach { key ->
+                    val id = key as Int
+                    val node = nodes[id]
+                    nodes[id] = node.copy(x = node.x + delta.x, y = node.y + delta.y)
+                }
+            },
             content = declareContent,
         )
     }
@@ -161,7 +199,10 @@ private fun NodeScope.NodeCard(node: DemoNode) {
         modifier = Modifier
             .fillMaxSize()
             .background(node.color)
-            .border(1.dp, Color.White.copy(alpha = 0.35f)),
+            .border(
+                width = if (isSelected) 4.dp else 1.dp,
+                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.35f),
+            ),
         contentAlignment = Alignment.Center,
     ) {
         // Reading detail here means labels recompose when the tier changes —

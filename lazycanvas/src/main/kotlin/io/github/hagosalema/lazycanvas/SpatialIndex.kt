@@ -256,6 +256,39 @@ internal class SpatialIndex {
         out.sort()
     }
 
+    /**
+     * The topmost node containing the canvas-space point ([x], [y]), or `-1`.
+     *
+     * "Topmost" is the highest index, because nodes draw in declaration order — so
+     * the last one declared is the one visually on top and therefore the one a
+     * pointer should hit.
+     */
+    fun topmostAt(x: Float, y: Float): Int {
+        if (itemCount == 0) return -1
+        var best = -1
+
+        if (gridWidth > 0 && gridHeight > 0) {
+            val cell = cellIndex(clampCellX(floorDiv(x)), clampCellY(floorDiv(y)))
+            var slot = cellOffsets[cell]
+            val end = cellOffsets[cell + 1]
+            while (slot < end) {
+                val i = cellItems[slot++]
+                if (i > best && contains(i, x, y)) best = i
+            }
+        }
+        for (n in 0 until oversized.size) {
+            val i = oversized[n]
+            if (i > best && contains(i, x, y)) best = i
+        }
+        return best
+    }
+
+    private fun contains(index: Int, x: Float, y: Float): Boolean {
+        val base = index * 4
+        return x >= boundsData[base] && x < boundsData[base + 2] &&
+            y >= boundsData[base + 1] && y < boundsData[base + 3]
+    }
+
     /** Cached canvas-space bounds of [index]. Allocates; prefer the accessors below on hot paths. */
     fun boundsOf(index: Int): Rect {
         val base = index * 4

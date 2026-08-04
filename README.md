@@ -2,10 +2,12 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M3 — culling, gestures, level-of-detail.** Not published yet. On a
-> Galaxy S20 FE at 120Hz, 10,000 nodes all on screen at once pan with ~2.7ms of
-> frame budget to spare at P90. Selection (M4) and edges (M5) are not built yet.
-> See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md).
+> **Status: M4 — culling, gestures, level-of-detail, interaction.** Not published
+> yet. Selection, node dragging, and marquee select work; edges (M5) do not exist
+> yet. Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes
+> panning with ~3.8ms of frame budget to spare at P90 on a Galaxy S20 FE at 120Hz;
+> the M4 run regressed at high percentiles and is unresolved pending a controlled
+> re-run. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.4.
 
 ## Why
 
@@ -59,6 +61,40 @@ already application state — that's exactly what dragging a node mutates.
 
 Inside a node, `zoom` and `detail` are available for content that should change with
 magnification (labels, detail, counter-scaled handles).
+
+## Selection and dragging
+
+```kotlin
+val selection = rememberSelectionState()
+
+LazyCanvas(
+    state = state,
+    selection = selection,
+    dragMode = CanvasDragMode.Pan,      // or Marquee, for rubber-band select
+    onNodeDrag = { keys, delta ->
+        // The canvas reports a canvas-space delta; you own node positions.
+        keys.forEach { key -> graph.move(key, delta) }
+    },
+) {
+    nodes(items = graph.nodes, bounds = { ... }, key = { it.id }) { node ->
+        NodeCard(node, highlighted = isSelected)
+    }
+}
+```
+
+The canvas deliberately does **not** own node positions — it reports the delta and
+you update your data, which is the only arrangement that works when bounds come from
+your own state. Dragging a selected node moves the whole selection.
+
+Arbitration, decided when the pointer passes touch slop:
+
+| Gesture | Result |
+|---|---|
+| Drag from a node (with `onNodeDrag`) | moves the node(s) |
+| Drag from empty canvas, `dragMode = Pan` | pans the camera |
+| Drag from empty canvas, `dragMode = Marquee` | rubber-band selects |
+| Two fingers, anywhere | always the camera |
+| Tap | selects that node, or clears the selection |
 
 ## Level of detail
 
