@@ -12,6 +12,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -82,6 +83,11 @@ private val DefaultMarqueeColor = Color(0xFF3F72AF)
  *   data. Supplying this is what enables node dragging.
  * @param onNodeDragEnd called once when a node drag finishes, for committing an undo
  *   step or persisting positions.
+ * @param onEdgeTap called when a tap lands on an edge and not on a node. Nodes win
+ *   ties: an edge running under a node is unreachable, which matches what the user
+ *   sees.
+ * @param edgeTapTolerance how close a tap must be to an edge, in screen pixels. A
+ *   2px stroke is far too thin to hit reliably, so the target is widened.
  * @param marqueeColor colour of the marquee rectangle.
  * @param content node declarations. Re-evaluated when the caller recomposes.
  */
@@ -95,10 +101,14 @@ public fun LazyCanvas(
     dragMode: CanvasDragMode = CanvasDragMode.Pan,
     onNodeDrag: ((keys: Set<Any>, canvasDelta: Offset) -> Unit)? = null,
     onNodeDragEnd: (() -> Unit)? = null,
+    onEdgeTap: ((edgeKey: Any) -> Unit)? = null,
+    edgeTapTolerance: Float = 12f,
     marqueeColor: Color = DefaultMarqueeColor,
     content: LazyCanvasScope.() -> Unit,
 ) {
-    val provider = CanvasItemProvider(LazyCanvasScopeImpl().apply(content).intervals)
+    val declared = LazyCanvasScopeImpl().apply(content)
+    val provider = CanvasItemProvider(declared.intervals)
+    val edgeProvider = EdgeProvider(declared.edgeIntervals)
     val holder = remember { CanvasMeasureHolder() }
     val subcomposeState = remember {
         SubcomposeLayoutState(SubcomposeSlotReusePolicy(MaxRetainedSlots))
@@ -112,6 +122,7 @@ public fun LazyCanvas(
     val latestDragMode by rememberUpdatedState(dragMode)
     val latestOnNodeDrag by rememberUpdatedState(onNodeDrag)
     val latestOnNodeDragEnd by rememberUpdatedState(onNodeDragEnd)
+    val latestOnEdgeTap by rememberUpdatedState(onEdgeTap)
 
     val interactions = remember(state, holder, selection, marquee) {
         CanvasInteractions(
@@ -120,6 +131,13 @@ public fun LazyCanvas(
             keysIn = { rect -> holder.keysIn(rect) },
             selection = selection,
             marquee = marquee,
+            edgeAt = { point, zoom ->
+                // Tolerance is given in screen pixels, so it converts to canvas units
+                // by dividing by zoom: a fixed screen target, whatever the camera does.
+                holder.edgeAt(point, edgeTapTolerance / zoom)
+                    ?.let { holder.edgeProvider?.key(it) }
+            },
+            onEdgeTap = { latestOnEdgeTap },
             dragMode = { latestDragMode },
             onNodeDrag = { latestOnNodeDrag },
             onNodeDragEnd = { latestOnNodeDragEnd },
@@ -163,6 +181,8 @@ public fun LazyCanvas(
             // Placed after graphicsLayer so it draws inside the camera transform,
             // which means placeholders draw in canvas coordinates like nodes do.
             .drawBehind {
+                drawEdges(holder, state.zoom)
+
                 val drawOnly = holder.drawOnly
                 if (drawOnly.size == 0) return@drawBehind
                 // One scope, mutated per node: the whole point of the draw-only tier
@@ -210,10 +230,12 @@ public fun LazyCanvas(
         val viewportHeight = constraints.maxHeight
         state.updateViewportSize(IntSize(viewportWidth, viewportHeight))
 
-        holder.ensureBuilt(provider)
+        holder.ensureBuilt(provider, edgeProvider)
         // Reading visibleCanvasRect subscribes this measure pass to the camera, so
         // panning and zooming recompute the visible set.
-        holder.index.query(state.visibleCanvasRect, holder.visible)
+        val visibleRect = state.visibleCanvasRect
+        holder.index.query(visibleRect, holder.visible)
+        holder.cullEdges(visibleRect)
 
         val visible = holder.visible
         val drawOnlyTier = state.zoom < lod.drawOnlyBelow
@@ -272,6 +294,82 @@ internal class CanvasMeasureHolder {
 
     private var lastProvider: CanvasItemProvider? = null
 
+    /** Node key to node index, so edges can resolve their endpoints. */
+    private var keyToIndex: HashMap<Any, Int> = HashMap()
+
+    var edgeProvider: EdgeProvider? = null
+        private set
+    var edgeGeometry: EdgeGeometry? = null
+        private set
+
+    /** Visible edges, recomputed per frame; edge geometry itself is cached. */
+    val visibleEdges: IndexBuffer = IndexBuffer()
+
+    /** Reused across edges and frames so drawing a graph does not allocate per edge. */
+    val edgePath: Path = Path()
+
+    /**
+     * Resolves every edge's endpoints and bounds. Done on rebuild rather than per
+     * frame: endpoints only move when node positions do, and node positions only move
+     * when the caller recomposes.
+     */
+    fun buildEdges(edges: EdgeProvider) {
+        edgeProvider = edges
+        if (edges.edgeCount == 0) {
+            edgeGeometry = null
+            return
+        }
+        val geometry = EdgeGeometry(edges.edgeCount)
+        for (edge in 0 until edges.edgeCount) {
+            val sourceIndex = keyToIndex[edges.from(edge)]
+            val targetIndex = keyToIndex[edges.to(edge)]
+            // Dangling endpoints are skipped, not fatal: graph data routinely outlives
+            // the nodes it points at.
+            if (sourceIndex == null || targetIndex == null) continue
+
+            val sourceRect = index.boundsOf(sourceIndex)
+            val targetRect = index.boundsOf(targetIndex)
+            val anchor = edges.anchor(edge)
+            val a = anchorPoint(sourceRect, targetRect.center, anchor)
+            val b = anchorPoint(targetRect, sourceRect.center, anchor)
+            geometry.set(edge, a, b, edges.routing(edge))
+        }
+        edgeGeometry = geometry
+    }
+
+    /** Fills [visibleEdges] with the edges whose bounds intersect [rect]. */
+    fun cullEdges(rect: Rect) {
+        visibleEdges.clear()
+        val geometry = edgeGeometry ?: return
+        val edges = edgeProvider ?: return
+        for (edge in 0 until edges.edgeCount) {
+            if (!geometry.resolved[edge]) continue
+            if (geometry.intersects(edge, rect)) visibleEdges.add(edge)
+        }
+    }
+
+    /** The topmost visible edge within [tolerance] canvas units of [point], or null. */
+    fun edgeAt(point: Offset, tolerance: Float): Int? {
+        val geometry = edgeGeometry ?: return null
+        val edges = edgeProvider ?: return null
+        var best: Int? = null
+        var bestDistance = tolerance
+        for (n in 0 until visibleEdges.size) {
+            val edge = visibleEdges[n]
+            val distance = distanceToEdge(
+                point,
+                geometry.start(edge),
+                geometry.end(edge),
+                edges.routing(edge),
+            )
+            if (distance <= bestDistance) {
+                bestDistance = distance
+                best = edge
+            }
+        }
+        return best
+    }
+
     /**
      * Node keys, resolved once per rebuild rather than per frame. `subcompose`
      * needs an `Any` slot id, so an `Int` key would box on every visible node on
@@ -299,14 +397,19 @@ internal class CanvasMeasureHolder {
     var placementCount: Int = 0
         private set
 
-    fun ensureBuilt(provider: CanvasItemProvider) {
+    fun ensureBuilt(provider: CanvasItemProvider, edges: EdgeProvider) {
         if (lastProvider !== provider) {
             index.rebuild(provider.itemCount) { provider.bounds(it) }
             keys = Array(provider.itemCount) { provider.key(it) }
+            keyToIndex = HashMap(provider.itemCount)
+            for (i in 0 until provider.itemCount) {
+                keyToIndex[keys[i] ?: i] = i
+            }
             // The cached lambdas close over the previous provider, so they must go
             // when it does — otherwise nodes would render stale content.
             contents = arrayOfNulls(provider.itemCount)
             lastProvider = provider
+            buildEdges(edges)
         }
     }
 
@@ -387,6 +490,38 @@ internal class MutableNodeDrawScope(
     }
 
     fun isDelegatingTo(candidate: DrawScope): Boolean = delegate === candidate
+}
+
+/**
+ * Draws every visible edge in one pass, reusing a single [Path] and reusing the
+ * [Stroke] whenever consecutive edges share a width — the common case, since most
+ * graphs stroke every edge the same. Without that, a graph would allocate a `Stroke`
+ * per edge per frame.
+ */
+private fun DrawScope.drawEdges(holder: CanvasMeasureHolder, zoom: Float) {
+    val edges = holder.edgeProvider ?: return
+    val geometry = holder.edgeGeometry ?: return
+    val visible = holder.visibleEdges
+    if (visible.size == 0) return
+
+    val path = holder.edgePath
+    var stroke: Stroke? = null
+    var strokeWidth = Float.NaN
+
+    for (n in 0 until visible.size) {
+        val edge = visible[n]
+        buildEdgePath(path, geometry.start(edge), geometry.end(edge), edges.routing(edge))
+
+        val declaredWidth = edges.strokeWidth(edge)
+        // A stroke that should stay one width on screen has to shrink in canvas units
+        // as the camera zooms in, because the whole scene is scaled by the layer.
+        val width = if (edges.scaleStroke(edge)) declaredWidth else declaredWidth / zoom
+        if (stroke == null || width != strokeWidth) {
+            stroke = Stroke(width = width)
+            strokeWidth = width
+        }
+        drawPath(path = path, color = edges.color(edge), style = stroke)
+    }
 }
 
 private class NodeScopeImpl(

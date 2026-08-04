@@ -2,12 +2,13 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M4 — culling, gestures, level-of-detail, interaction.** Not published
-> yet. Selection, node dragging, and marquee select work; edges (M5) do not exist
-> yet. Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes
+> **Status: M5 — feature-complete for v1.** Not published yet. Culling, gestures,
+> level-of-detail, selection, node dragging, marquee select, and edges all work.
+> Still to come: accessibility and the API freeze (M6), docs and samples (M7).
+> Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes
 > panning with ~3.8ms of frame budget to spare at P90 on a Galaxy S20 FE at 120Hz;
-> the M4 run regressed at high percentiles and is unresolved pending a controlled
-> re-run. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.4.
+> a later run regressed at high percentiles and is unresolved pending a controlled
+> re-run on known hardware. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.3–6.5.
 
 ## Why
 
@@ -34,8 +35,11 @@ the case that still misses its target.
 - **Connections included.** Edge routing, culling that correctly keeps
   offscreen-endpoint edges crossing the viewport, and hit-testing.
 
-The performance claim is meant literally and is tracked by a benchmark suite in
-CI, not asserted in a README.
+The performance claim is meant literally: there is a macrobenchmark suite, it runs on
+physical hardware, and the numbers — including the cases that miss their target — are
+written down in [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md). It does **not** yet run in
+CI, because hosted runners have no device and emulator frame timing is not evidence of
+anything; that gap is tracked, not papered over.
 
 ## Usage
 
@@ -61,6 +65,37 @@ already application state — that's exactly what dragging a node mutates.
 
 Inside a node, `zoom` and `detail` are available for content that should change with
 magnification (labels, detail, counter-scaled handles).
+
+## Edges
+
+```kotlin
+LazyCanvas(state = state, onEdgeTap = { key -> inspect(key) }) {
+    nodes(items = graph.nodes, bounds = { ... }, key = { it.id }) { NodeCard(it) }
+
+    edges(
+        items = graph.edges,
+        from = { it.sourceId },          // node keys, resolved against the nodes above
+        to = { it.targetId },
+        key = { it.id },
+        routing = EdgeRouting.Bezier,    // or Straight, Orthogonal
+        anchor = EdgeAnchor.Auto,        // attach to node borders, not centres
+        scaleStrokeWithZoom = false,     // hairline at every zoom level
+    )
+}
+```
+
+Edges are **drawn, never composed.** A graph's edges outnumber its nodes — the sample
+has 19,800 against 10,000 — so a composable per edge would spend the frame budget on
+things that are only ever a stroke. They batch into one draw pass.
+
+Two details that matter in practice: culling uses each edge's **bounds**, not its
+endpoints, so an edge whose endpoints are both offscreen still draws when its curve
+crosses the viewport; and an edge naming a node key that doesn't exist is skipped
+rather than throwing, because graph data outlives the nodes it points at.
+
+Hit-testing measures real distance to the routed path, with the tolerance given in
+screen pixels so the tap target stays the same physical size at any zoom. Nodes win
+ties.
 
 ## Selection and dragging
 

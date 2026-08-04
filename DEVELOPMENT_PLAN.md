@@ -194,7 +194,7 @@ recorded rather than rediscovered):
 | **M2** | Viewport + gestures | Pan/zoom/fling/limits/focal anchoring; animated camera moves | **done** — see §6.2 |
 | **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | **done** — see §6.3 |
 | **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration | **done** — see §6.4. Nested-scroll interop deferred |
-| **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing, labels | |
+| **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing | **done** — see §6.5. Edge labels deferred |
 | **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | |
 | **M7** | Docs + samples | Node editor, whiteboard, mind-map samples; Dokka site; README with GIFs | |
 | **M8** | 1.0.0 | Maven Central release, announce | |
@@ -466,6 +466,64 @@ should hand back an unconsumed pan — a design question in its own right (does 
 inside a vertical scroller ever release the gesture, and on which axis?). Shipping it
 half-considered would bake in the wrong answer, so it is its own task rather than a
 tail-end of M4.
+
+### 6.5 M5 results
+
+**Edges are drawn, never composed.** A graph's edges outnumber its nodes — the sample
+has 19,800 against 10,000 — and a composable per edge would spend the frame budget on
+things that are only ever a stroke. A test asserts this directly: 5,000 edges between
+two nodes still produce exactly two compositions.
+
+**Endpoints are node keys**, resolved against the nodes declared in the same canvas via
+a key-to-index map built during rebuild. An edge naming a key no node claims is
+**skipped, not fatal** — graph data routinely outlives the nodes it points at, and
+throwing would turn a stale reference into a crash.
+
+**Culling is by edge bounds, not endpoints.** This is the case that makes edge culling
+genuinely different from node culling: an edge whose *endpoints are both offscreen* can
+still cross the viewport, so culling on endpoints would make it vanish mid-pan. Bounds
+include bezier control points, since a cubic lies inside its control hull — conservative
+on purpose, because over-reporting costs a wasted stroke and under-reporting is a
+visible bug. Both cases are tested.
+
+**Geometry is resolved once per rebuild, not per frame.** Anchor points only move when
+node positions do, and node positions only move when the caller recomposes; panning and
+zooming just re-test cached bounds. At 19,800 edges that is ~20k float comparisons per
+frame, which is cheap but still O(edges) — indexing edges spatially is the next step if
+it ever shows up in a profile.
+
+**Three routings** — `Straight`, `Orthogonal`, `Bezier` — plus two anchor modes. `Auto`
+scales the centre-to-centre ray until it meets the node border, so edges touch borders
+instead of disappearing under nodes; `Center` runs them underneath.
+
+**`scaleStrokeWithZoom`** exists because both answers are right: an edge that is part of
+the artwork should scale with the camera, and a hairline connector should stay a hairline
+at every zoom. When false the width is divided by zoom to cancel the layer transform.
+
+**Hit-testing** measures true distance to the routed path — per-segment for orthogonal,
+16 samples for bezier — with tolerance given in *screen* pixels and converted to canvas
+units, so the target stays the same physical size at any zoom. Nodes win ties: an edge
+running under a node is unreachable, which matches what the user sees.
+
+**Allocation care in the draw pass:** one `Path` reused across edges and frames, and the
+`Stroke` object reused whenever consecutive edges share a width — the common case, since
+most graphs stroke every edge alike. Without that, a graph allocates a `Stroke` per edge
+per frame.
+
+**Verified on device:** 19,800 edges render as hairlines attached to node borders, and
+tapping a node still selects it. Also fixed a sample bug this exposed — Android 15+
+draws edge-to-edge by default, so the header was sliding under the status bar.
+
+**Not re-benchmarked.** The Galaxy S20 FE used for every previous measurement was
+disconnected and a different phone (SM-S936N, API 36) is attached now, so any new frame
+numbers would not be comparable with §6.1–6.4. The §6.3 numbers remain the last
+trustworthy measurement, and the §6.4 high-percentile regression is still unresolved.
+Both want the same thing: a controlled re-run on known hardware.
+
+**Deferred: edge labels.** Composable labels anchored to an edge midpoint need their own
+culling pass (a label can be onscreen while most of its edge is not) and would reintroduce
+per-edge composition, which is exactly what this milestone avoided. It deserves a
+deliberate design rather than a tail-end addition.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a

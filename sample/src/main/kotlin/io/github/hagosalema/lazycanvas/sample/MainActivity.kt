@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.hagosalema.lazycanvas.CanvasDragMode
+import io.github.hagosalema.lazycanvas.EdgeRouting
 import io.github.hagosalema.lazycanvas.LazyCanvas
 import io.github.hagosalema.lazycanvas.LazyCanvasScope
 import io.github.hagosalema.lazycanvas.NodeDetail
@@ -73,6 +75,19 @@ private data class DemoNode(
     val color: Color,
 )
 
+/** Grid neighbours: each node joins the one to its right and the one below. */
+private class DemoEdge(val id: Int, val from: Int, val to: Int)
+
+private fun buildEdges(): List<DemoEdge> = buildList {
+    var id = 0
+    for (index in 0 until NodeCount) {
+        val column = index % GridSide
+        val row = index / GridSide
+        if (column < GridSide - 1) add(DemoEdge(id++, index, index + 1))
+        if (row < GridSide - 1) add(DemoEdge(id++, index, index + GridSide))
+    }
+}
+
 private fun buildNodes(): List<DemoNode> = List(NodeCount) { index ->
     val row = index / GridSide
     val column = index % GridSide
@@ -100,6 +115,9 @@ private fun CanvasStressDemo() {
     // A snapshot list so dragging a node re-measures the canvas. Node ids are also
     // their indices, which keeps the drag callback O(1).
     val nodes = remember { buildNodes().toMutableStateList() }
+    // ~19,800 edges against 10,000 nodes, which is the normal shape of a graph and
+    // the reason edges are drawn rather than composed.
+    val edges = remember { buildEdges() }
     val state = rememberCanvasState(initialZoom = 1f, zoomRange = 0.02f..4f)
     val selection = rememberSelectionState()
     var dragMode by remember { mutableStateOf(CanvasDragMode.Pan) }
@@ -126,13 +144,27 @@ private fun CanvasStressDemo() {
         ) { node ->
             NodeCard(node)
         }
+        edges(
+            items = edges,
+            from = { it.from },
+            to = { it.to },
+            key = { it.id },
+            // Straight reads best on a grid; Bezier is the default for node editors.
+            routing = EdgeRouting.Straight,
+            strokeWidth = { 1.5f },
+            // Hairlines that stay hairlines however far the camera zooms in.
+            scaleStrokeWithZoom = false,
+        )
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    // Android 15+ draws apps edge-to-edge by default, so without this the header
+    // slides under the status bar.
+    Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
         // Status on its own line: with four buttons beside it, a weighted Text gets
         // squeezed to a single character per line.
         Text(
-            text = "$NodeCount nodes · ${"%.2f".format(state.zoom)}× · ${selection.size} selected",
+            text = "$NodeCount nodes · ${edges.size} edges · " +
+                "${"%.2f".format(state.zoom)}× · ${selection.size} selected",
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
         )

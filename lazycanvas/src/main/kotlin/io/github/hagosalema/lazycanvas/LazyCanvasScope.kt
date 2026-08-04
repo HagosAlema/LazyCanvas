@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 
 /**
@@ -154,6 +155,42 @@ public interface LazyCanvasScope {
         placeholder: (NodeDrawScope.(item: T) -> Unit)? = null,
         content: @Composable NodeScope.(item: T) -> Unit,
     )
+
+    /**
+     * Declares connections between nodes, drawn beneath them.
+     *
+     * Edges are **drawn, never composed** — a graph's edges outnumber its nodes, and a
+     * composable per edge would spend the frame budget on things that are only ever a
+     * stroke. They are batched into one draw pass and culled by their own bounds,
+     * which correctly keeps an edge whose endpoints are both offscreen but whose curve
+     * crosses the viewport.
+     *
+     * Endpoints are node **keys**, resolved against the nodes declared in this same
+     * canvas. An edge referring to a key that no node claims is skipped rather than
+     * throwing, since graph data routinely outlives the nodes it points at.
+     *
+     * @param from key of the source node.
+     * @param to key of the target node.
+     * @param key stable identity for the edge, used by [LazyCanvas]'s `onEdgeTap`.
+     *   Defaults to positional identity.
+     * @param routing how the edge gets from one node to the other.
+     * @param anchor where on the nodes the edge attaches.
+     * @param strokeWidth stroke width in canvas units.
+     * @param scaleStrokeWithZoom when true (the default) the stroke scales with the
+     *   camera, like everything else on the canvas. Pass false for a hairline that
+     *   stays one width on screen at every zoom level.
+     */
+    public fun <E> edges(
+        items: List<E>,
+        from: (edge: E) -> Any,
+        to: (edge: E) -> Any,
+        key: ((edge: E) -> Any)? = null,
+        routing: EdgeRouting = EdgeRouting.Bezier,
+        anchor: EdgeAnchor = EdgeAnchor.Auto,
+        color: (edge: E) -> Color = { DefaultEdgeColor },
+        strokeWidth: (edge: E) -> Float = { 2f },
+        scaleStrokeWithZoom: Boolean = true,
+    )
 }
 
 /**
@@ -179,8 +216,41 @@ internal class CanvasInterval(
 /** Identity used when a caller declares nodes without supplying a key. */
 internal data class DefaultNodeKey(val interval: Int, val index: Int)
 
+/** Identity used when a caller declares edges without supplying a key. */
+internal data class DefaultEdgeKey(val interval: Int, val index: Int)
+
 internal class LazyCanvasScopeImpl : LazyCanvasScope {
     val intervals: MutableList<CanvasInterval> = mutableListOf()
+    val edgeIntervals: MutableList<EdgeInterval> = mutableListOf()
+
+    override fun <E> edges(
+        items: List<E>,
+        from: (edge: E) -> Any,
+        to: (edge: E) -> Any,
+        key: ((edge: E) -> Any)?,
+        routing: EdgeRouting,
+        anchor: EdgeAnchor,
+        color: (edge: E) -> Color,
+        strokeWidth: (edge: E) -> Float,
+        scaleStrokeWithZoom: Boolean,
+    ) {
+        val intervalIndex = edgeIntervals.size
+        edgeIntervals += EdgeInterval(
+            size = items.size,
+            key = if (key != null) {
+                { local -> key(items[local]) }
+            } else {
+                { local -> DefaultEdgeKey(intervalIndex, local) }
+            },
+            from = { local -> from(items[local]) },
+            to = { local -> to(items[local]) },
+            routing = routing,
+            anchor = anchor,
+            color = { local -> color(items[local]) },
+            strokeWidth = { local -> strokeWidth(items[local]) },
+            scaleStrokeWithZoom = scaleStrokeWithZoom,
+        )
+    }
 
     override fun node(
         key: Any,

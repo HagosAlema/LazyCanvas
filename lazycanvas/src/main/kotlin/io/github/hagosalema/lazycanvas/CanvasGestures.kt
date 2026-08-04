@@ -93,6 +93,9 @@ internal class CanvasInteractions(
     val keysIn: (canvasRect: Rect) -> List<Any>,
     val selection: SelectionState?,
     val marquee: MarqueeState,
+    /** Resolves a canvas-space point to the key of the edge under it, if any. */
+    val edgeAt: (canvasPoint: Offset, zoom: Float) -> Any?,
+    val onEdgeTap: () -> ((edgeKey: Any) -> Unit)?,
     /**
      * The caller's mutable inputs are read through providers rather than captured.
      *
@@ -275,11 +278,16 @@ internal fun Modifier.canvasInput(
                         // double-tap timeout: a delayed selection feels broken, and
                         // "select then zoom to it" is a sensible reading of a double
                         // tap anyway.
-                        if (interactions?.selection != null) {
-                            if (hitIndex >= 0) {
-                                interactions.selection.selectOnly(interactions.keyOf(hitIndex))
+                        if (hitIndex >= 0) {
+                            interactions?.selection?.selectOnly(interactions.keyOf(hitIndex))
+                        } else {
+                            // Nodes win ties, so edges are only consulted on a miss.
+                            val edgeKey = interactions?.edgeAt?.invoke(downCanvas, state.zoom)
+                            val onEdgeTap = interactions?.onEdgeTap?.invoke()
+                            if (edgeKey != null && onEdgeTap != null) {
+                                onEdgeTap(edgeKey)
                             } else {
-                                interactions.selection.clear()
+                                interactions?.selection?.clear()
                             }
                         }
 
