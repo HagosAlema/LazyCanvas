@@ -25,11 +25,11 @@ simplified tier, then framing all ten thousand nodes at once.
 > budget), panning with 10,000 nodes on screen puts the **median frame 3.3–4ms inside
 > budget**, reproducibly across runs.
 >
-> The **90th-percentile frame misses by ~2ms**, and that is a real shortfall rather than
-> measurement noise — three runs land within 0.5ms of each other. It is worse at mid zoom,
-> where hundreds of nodes are composed rather than drawn. So: the median claim holds, the
-> tail is unfinished work, and every number is in
-> [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.8 — including the cases that fail.
+> The **90th-percentile frame still misses**, by a few milliseconds. It used to miss by
+> ~21ms at mid zoom, where hundreds of nodes compose; a node budget that drops to drawing
+> when the visible count gets large brought that to ~7ms. So: the median claim holds, the
+> tail is smaller than it was but not gone, and every number — including the two
+> optimisations that failed — is in [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.8–6.9.
 
 ## Why
 
@@ -176,7 +176,9 @@ nodes(
 ```
 
 Supplying `placeholder` is what opts a node into that tier — without one it keeps
-composing at every zoom, which is correct but slower. Geometry arrives as primitives
+composing at every zoom, which is correct but slower. The same tier also engages on **load**
+rather than zoom: past `LodThresholds.maxComposedNodes` visible nodes the canvas draws
+instead of composing, which is worth ~14ms at P90 in a dense scene. Geometry arrives as primitives
 rather than a `Rect` because this path can run for thousands of nodes per frame, and
 `Offset`/`Size` are inline value classes while `Rect` is not.
 

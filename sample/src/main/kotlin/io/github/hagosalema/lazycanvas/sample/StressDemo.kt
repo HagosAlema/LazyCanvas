@@ -95,11 +95,6 @@ private fun buildNodes(): List<DemoNode> = List(NodeCount) { index ->
 }
 
 /**
- * 10,000 nodes on one canvas: culling, level-of-detail, gestures, selection, and
- * node dragging, all driven by the library. Also the workload the macrobenchmark
- * measures.
- */
-/**
  * 10,000 nodes and ~19,800 edges: culling, level-of-detail, gestures, selection, node
  * dragging, and batched edge drawing under load. Also the workload the macrobenchmark
  * measures, which is why its buttons have stable labels.
@@ -206,7 +201,8 @@ fun StressDemo(modifier: Modifier = Modifier) {
             selection = selection,
             dragMode = dragMode,
             // Without this the canvas is gesture-only, which means unreachable for a
-            // screen-reader or keyboard user beyond the first viewport.
+            // screen-reader or keyboard user beyond the first viewport. Measured at mid
+            // zoom with hundreds of nodes composed: no detectable frame-time cost.
             accessibility = remember {
                 CanvasAccessibility(nodeLabel = { key -> "Node $key" })
             },

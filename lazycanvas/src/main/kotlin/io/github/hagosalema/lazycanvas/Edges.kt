@@ -155,9 +155,14 @@ internal fun edgeBounds(a: Offset, b: Offset, routing: EdgeRouting): Rect {
     return Rect(left, top, right, bottom)
 }
 
-/** Builds [routing] from [a] to [b] into [path], which is reset first. */
-internal fun buildEdgePath(path: Path, a: Offset, b: Offset, routing: EdgeRouting) {
-    path.reset()
+/**
+ * Appends [routing] from [a] to [b] to [path], **without** resetting it.
+ *
+ * Appending rather than replacing is what lets many edges share one path and therefore
+ * one draw call. A `Path` holding disjoint sub-paths draws in a single operation, so a
+ * graph with one edge style costs one `drawPath` instead of one per edge.
+ */
+internal fun appendEdgePath(path: Path, a: Offset, b: Offset, routing: EdgeRouting) {
     path.moveTo(a.x, a.y)
     when (routing) {
         EdgeRouting.Straight -> path.lineTo(b.x, b.y)

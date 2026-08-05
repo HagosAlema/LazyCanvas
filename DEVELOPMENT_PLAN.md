@@ -696,6 +696,81 @@ limits are why P95 is untrustworthy here. They do **not** undermine the P50 resu
 P90 shortfall, both of which reproduce. Fixing them properly means a device with locked
 clocks or Firebase Test Lab, which is the same infrastructure the CI gap needs.
 
+### 6.9 Fixing the P90 tail
+
+Four hypotheses, two wrong, one wrong in an instructive way. Every number below is a
+*within-run* comparison — variants measured minutes apart in one thermal window — because
+cross-run comparisons on this hardware drift far more than the effects being measured.
+
+#### 1. Edge draw calls — right, but not where expected
+
+Edges claimed to batch "into one draw pass", and did: one pass with **one `drawPath` per
+edge**. Consecutive edges sharing a colour and width now accumulate into a single path and
+a single call, which for a uniform graph is one call instead of hundreds.
+
+Measured on battery: the 10,000-node case improved from P90 +1.90ms to **+0.23ms**, P50
+−3.96 to −5.68. Mid zoom — the target — did not move. Right diagnosis, wrong case.
+
+Batching is gated on visible-edge count (`MinEdgesToBatch`), because with few edges visible
+it measured *worse*: one path spanning widely separated edges has enormous bounds. The gate
+lets each regime take the cheaper route.
+
+#### 2. The accessibility wrapper — refuted
+
+M6 wraps each node in a `Box` to carry semantics, which doubles layout nodes when
+accessibility is on, and the benchmark's demo has it on. Disabling it changed nothing at any
+zoom. The wrapper is not a measurable cost, and the M6 concern was unfounded.
+
+#### 3. The node budget — right idea, harmful first attempt
+
+Zoom is only a proxy for how much a frame costs; the node count is the cost. So
+`LodThresholds.maxComposedNodes` drops to the draw-only tier when too many nodes are
+visible, whatever the zoom.
+
+The first attempt **made mid zoom worse**: P90 29.37ms with the budget on against 23.90ms
+with it off. The default (256) sat almost exactly on the ~264 nodes mid zoom produces, so
+panning oscillated across the threshold, tearing down and rebuilding hundreds of
+compositions every few frames. A hard threshold placed at a typical value is the worst
+possible setting.
+
+That result did not disprove the idea — it meant the idea had never run. A three-way
+comparison in one window separated the two:
+
+| mid zoom | P50 | P90 |
+|---|---|---|
+| budget firmly engaged (10) | −0.96 | **7.75** |
+| budget at the boundary (256) | 2.53 | 29.37 |
+| budget off | 1.82 | 23.25 |
+
+Drawing rather than composing is worth **~15ms at P90**. The threshold was the problem.
+
+#### 4. Hysteresis — the fix
+
+The budget now latches: it engages above `maxComposedNodes` and releases only below 75% of
+it, so a pan cannot oscillate it. The default moved to 128, well clear of the counts that
+produced the numbers above.
+
+| mid zoom, shipping config | P50 | P90 | P95 |
+|---|---|---|---|
+| budget off | +1.87 | 21.11 | 31.45 |
+| **budget 128 + hysteresis** | **−2.24** | **6.77** | 13.26 |
+| budget 10 (firmly engaged) | −1.47 | 6.63 | 12.67 |
+
+The shipped setting matches the firmly-engaged case, so the thrash is gone, and beats
+budget-off by ~14ms at P90. Mid zoom now meets the P50 target as well (+1.87 → −2.24).
+
+#### What this leaves
+
+Mid zoom is no longer the worst case; it is now comparable to the others. P90 still exceeds
+zero everywhere, so the split target in §4 stands: **P50 met, P90 not**. The remaining tail
+is Compose's own per-node cost for caller content, which the library can bound — that is
+what the budget does — but cannot make cheaper.
+
+**A note on process.** The first budget attempt would have shipped as a regression on the
+strength of a principled-sounding argument. What caught it was measuring the *shipping
+configuration* rather than assuming it inherited a related result, and comparing variants
+inside one run rather than across runs. Both are cheap; neither is optional.
+
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a
 project dies at 0.9.

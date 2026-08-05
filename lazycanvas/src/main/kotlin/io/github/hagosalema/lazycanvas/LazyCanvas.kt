@@ -43,6 +43,18 @@ private val TopLeftOrigin = TransformOrigin(0f, 0f)
 private val DefaultMarqueeColor = Color(0xFF3F72AF)
 
 /**
+ * Visible-edge count above which edges are batched into shared paths. Chosen from
+ * measurement, not taste: see `drawEdges`.
+ */
+private const val MinEdgesToBatch = 64
+
+/**
+ * Once the node budget engages, it holds until the visible count drops to this fraction of
+ * it. Pure hysteresis: the gap is what stops a pan from oscillating across the threshold.
+ */
+private const val BudgetReleaseFraction = 0.75f
+
+/**
  * A virtualized, infinitely pannable and zoomable canvas.
  *
  * Only nodes intersecting the viewport are composed. Nodes declare canvas-space
@@ -270,7 +282,20 @@ public fun LazyCanvas(
         holder.cullEdges(visibleRect)
 
         val visible = holder.visible
-        val drawOnlyTier = state.zoom < lod.drawOnlyBelow
+        // Either trigger drops to draw-only: too far out to read, or too many nodes to
+        // afford. The second is what makes mid zoom survivable — see LodThresholds.
+        //
+        // The budget latches, with a lower release point than engage point. Without that
+        // hysteresis a pan that nudges the visible count back and forth across the
+        // threshold tears down and rebuilds hundreds of compositions every few frames,
+        // which measured *worse* than never engaging at all (P90 29.4ms against 23.3ms).
+        val budget = lod.maxComposedNodes
+        holder.budgetEngaged = when {
+            visible.size > budget -> true
+            holder.budgetEngaged -> visible.size > budget * BudgetReleaseFraction
+            else -> false
+        }
+        val drawOnlyTier = state.zoom < lod.drawOnlyBelow || holder.budgetEngaged
         holder.drawOnly.clear()
         holder.beginPlacement(visible.size)
 
@@ -325,6 +350,9 @@ internal class CanvasMeasureHolder {
     val drawOnly: IndexBuffer = IndexBuffer()
 
     private var lastProvider: CanvasItemProvider? = null
+
+    /** Latched state of the node budget; see the hysteresis note in the measure block. */
+    var budgetEngaged: Boolean = false
 
     /** Node key to node index, so edges can resolve their endpoints. */
     private var keyToIndex: HashMap<Any, Int> = HashMap()
@@ -525,10 +553,18 @@ internal class MutableNodeDrawScope(
 }
 
 /**
- * Draws every visible edge in one pass, reusing a single [Path] and reusing the
- * [Stroke] whenever consecutive edges share a width — the common case, since most
- * graphs stroke every edge the same. Without that, a graph would allocate a `Stroke`
- * per edge per frame.
+ * Draws every visible edge, accumulating consecutive edges that share a colour and width
+ * into **one** path and therefore one draw call.
+ *
+ * This is the difference between "one draw pass" and "one draw call". Previously each edge
+ * built its own path and issued its own `drawPath`; at mid zoom that is several hundred
+ * draw calls per frame, which measured as the single worst case in the whole benchmark
+ * suite. Style comes from the `edges()` interval, so in practice every edge in a run shares
+ * one — the batch flushes only where the caller actually changed style, and a uniform graph
+ * costs exactly one call.
+ *
+ * Run-length batching rather than grouping into buckets, because it needs no map, no
+ * sorting, and no allocation, and edges are already visited in declaration order.
  */
 private fun DrawScope.drawEdges(holder: CanvasMeasureHolder, zoom: Float) {
     val edges = holder.edgeProvider ?: return
@@ -536,17 +572,69 @@ private fun DrawScope.drawEdges(holder: CanvasMeasureHolder, zoom: Float) {
     val visible = holder.visibleEdges
     if (visible.size == 0) return
 
+    // Batching is not free: one path spanning many widely-spread edges has enormous
+    // bounds, and when only a handful of edges are visible that measured *worse* than a
+    // draw call each (at 1x zoom, ~1.2ms at P50). Above this count the amortisation wins
+    // decisively — the 10,000-node case improved ~1.7ms at P90. So the count decides.
+    if (visible.size < MinEdgesToBatch) {
+        drawEdgesIndividually(holder, zoom)
+        return
+    }
+
+    val path = holder.edgePath
+    path.reset()
+
+    var batchColor = Color.Unspecified
+    var batchWidth = Float.NaN
+    var batchStroke: Stroke? = null
+    var batched = 0
+
+    for (n in 0 until visible.size) {
+        val edge = visible[n]
+        val color = edges.color(edge)
+        val declaredWidth = edges.strokeWidth(edge)
+        // A stroke that should stay one width on screen has to shrink in canvas units as
+        // the camera zooms in, because the whole scene is scaled by the layer.
+        val width = if (edges.scaleStroke(edge)) declaredWidth else declaredWidth / zoom
+
+        if (batched > 0 && (color != batchColor || width != batchWidth)) {
+            drawPath(path = path, color = batchColor, style = batchStroke!!)
+            path.reset()
+            batched = 0
+        }
+        if (batched == 0) {
+            batchColor = color
+            batchWidth = width
+            batchStroke = Stroke(width = width)
+        }
+
+        appendEdgePath(path, geometry.start(edge), geometry.end(edge), edges.routing(edge))
+        batched++
+    }
+
+    if (batched > 0) {
+        drawPath(path = path, color = batchColor, style = batchStroke!!)
+    }
+}
+
+/**
+ * One path and one draw call per edge. Cheaper than batching when few edges are visible,
+ * because each path's bounds stay tight to its own edge.
+ */
+private fun DrawScope.drawEdgesIndividually(holder: CanvasMeasureHolder, zoom: Float) {
+    val edges = holder.edgeProvider ?: return
+    val geometry = holder.edgeGeometry ?: return
+    val visible = holder.visibleEdges
     val path = holder.edgePath
     var stroke: Stroke? = null
     var strokeWidth = Float.NaN
 
     for (n in 0 until visible.size) {
         val edge = visible[n]
-        buildEdgePath(path, geometry.start(edge), geometry.end(edge), edges.routing(edge))
+        path.reset()
+        appendEdgePath(path, geometry.start(edge), geometry.end(edge), edges.routing(edge))
 
         val declaredWidth = edges.strokeWidth(edge)
-        // A stroke that should stay one width on screen has to shrink in canvas units
-        // as the camera zooms in, because the whole scene is scaled by the layer.
         val width = if (edges.scaleStroke(edge)) declaredWidth else declaredWidth / zoom
         if (stroke == null || width != strokeWidth) {
             stroke = Stroke(width = width)

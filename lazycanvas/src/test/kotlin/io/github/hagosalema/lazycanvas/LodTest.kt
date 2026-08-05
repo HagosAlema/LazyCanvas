@@ -174,3 +174,94 @@ class LodTest {
         assertEquals(thresholds, LodThresholds(0.5f, 0.5f))
     }
 }
+
+/**
+ * The node budget: the tier that engages on *load* rather than zoom. Benchmarking found
+ * the worst frames were at mid zoom, where a few hundred nodes compose while the zoom
+ * thresholds still say "compose" — this bounds that directly.
+ */
+@RunWith(AndroidJUnit4::class)
+class NodeBudgetTest {
+
+    @get:Rule
+    val rule = createComposeRule()
+
+    private val live = mutableSetOf<Int>()
+
+    private fun setContent(state: CanvasState, budget: Int, withPlaceholder: Boolean = true) {
+        rule.setContent {
+            LazyCanvas(
+                modifier = Modifier.size(400.dp, 400.dp),
+                state = state,
+                lod = LodThresholds(maxComposedNodes = budget),
+            ) {
+                nodes(
+                    items = List(TotalNodes) { it },
+                    bounds = ::nodeBounds,
+                    key = { it },
+                    placeholder = if (!withPlaceholder) null else { _ -> drawRect(Color.Blue) },
+                ) { index ->
+                    DisposableEffect(index) {
+                        live += index
+                        onDispose { live -= index }
+                    }
+                    Box(Modifier.fillMaxSize())
+                }
+            }
+        }
+        rule.waitForIdle()
+    }
+
+    @Test
+    fun `a generous budget leaves nodes composed`() {
+        setContent(CanvasState(), budget = 10_000)
+
+        assertTrue("expected nodes composed at 1x", live.isNotEmpty())
+    }
+
+    @Test
+    fun `exceeding the budget drops the whole frame to draw-only`() {
+        val state = CanvasState()
+        setContent(state, budget = 2)
+
+        // The viewport holds far more than two nodes, so the budget engages even though
+        // the zoom is 1x and would otherwise compose.
+        assertEquals(emptySet<Int>(), live.toSet())
+    }
+
+    @Test
+    fun `the budget cannot drop nodes that have no placeholder`() {
+        setContent(CanvasState(), budget = 2, withPlaceholder = false)
+
+        // Nothing cheap to draw instead, so dropping them would make them vanish.
+        assertTrue(live.isNotEmpty())
+    }
+
+    @Test
+    fun `zooming in below the budget restores composition`() {
+        val state = CanvasState(zoomRange = 0.02f..8f)
+        // A 400dp viewport at density 1 shows a 2x2 block of this grid, so the budget has
+        // to sit below four to engage at 1x, and at or above one to release at 6x.
+        setContent(state, budget = 2)
+        assertEquals(emptySet<Int>(), live.toSet())
+
+        // Zoom in *and* aim at a node. At 6x the viewport covers 400/6 = 67 canvas units,
+        // which is smaller than the 100-unit gap between nodes in this grid — zooming
+        // alone can land entirely in empty space, which is what caught this test out.
+        // Centred on (50,50) the visible rect is (17,17)-(83,83), which overlaps node 0.
+        rule.runOnIdle {
+            state.zoomTo(6f)
+            state.centerOn(Offset(50f, 50f))
+        }
+        rule.waitForIdle()
+
+        assertTrue("fewer nodes fit, so the budget should no longer bite", live.isNotEmpty())
+    }
+
+    @Test
+    fun `budget must be positive`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            LodThresholds(maxComposedNodes = 0)
+        }
+    }
+}

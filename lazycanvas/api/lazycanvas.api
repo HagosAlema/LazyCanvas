@@ -96,10 +96,11 @@ public final class io.github.hagosalema.lazycanvas.LodThresholds {
     public boolean equals(java.lang.Object);
     public final float getDrawOnlyBelow();
     public final float getSimplifiedBelow();
+    public final int getMaxComposedNodes();
     public int hashCode();
     public io.github.hagosalema.lazycanvas.LodThresholds();
-    public io.github.hagosalema.lazycanvas.LodThresholds(float, float);
-    public io.github.hagosalema.lazycanvas.LodThresholds(float, float, int, kotlin.jvm.internal.DefaultConstructorMarker);
+    public io.github.hagosalema.lazycanvas.LodThresholds(float, float, int);
+    public io.github.hagosalema.lazycanvas.LodThresholds(float, float, int, int, kotlin.jvm.internal.DefaultConstructorMarker);
     public java.lang.String toString();
 }
 
