@@ -21,10 +21,15 @@ simplified tier, then framing all ten thousand nodes at once.
 > ABI is frozen in [`api/lazycanvas.api`](lazycanvas/api/lazycanvas.api) behind a CI gate,
 > and the sample app covers all of it. Release is M8.
 >
-> Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes panning
-> with ~3.8ms of frame budget to spare at P90 on a Galaxy S20 FE at 120Hz. A later run
-> regressed at high percentiles and is **unresolved** pending a controlled re-run on known
-> hardware. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.3–6.5.
+> **Performance, stated carefully.** On the reference device (Galaxy S25+, 120Hz, ~8.3ms
+> budget), panning with 10,000 nodes on screen puts the **median frame 3.3–4ms inside
+> budget**, reproducibly across runs.
+>
+> The **90th-percentile frame misses by ~2ms**, and that is a real shortfall rather than
+> measurement noise — three runs land within 0.5ms of each other. It is worse at mid zoom,
+> where hundreds of nodes are composed rather than drawn. So: the median claim holds, the
+> tail is unfinished work, and every number is in
+> [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.8 — including the cases that fail.
 
 ## Why
 
@@ -52,10 +57,11 @@ the case that still misses its target.
   offscreen-endpoint edges crossing the viewport, and hit-testing.
 
 The performance claim is meant literally: there is a macrobenchmark suite, it runs on
-physical hardware, and the numbers — including the cases that miss their target — are
-written down in [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md). It does **not** yet run in
-CI, because hosted runners have no device and emulator frame timing is not evidence of
-anything; that gap is tracked, not papered over.
+physical hardware, and every number — including the cases that miss their target and the
+methodology that is not yet good enough to settle them — is written down in
+[`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md). It does **not** run in CI, because hosted
+runners have no device and emulator frame timing is not evidence of anything; that gap is
+tracked, not papered over.
 
 ## Usage
 

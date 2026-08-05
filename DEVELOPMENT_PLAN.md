@@ -136,11 +136,19 @@ half-built; see §6.6 for why.*
 Contractual, since performance is the headline. Measured on a physical device,
 tracked in CI from M1:
 
-- 10,000 nodes, **`frameOverrunMs` P90 ≤ 0** while panning and zooming — that is,
-  the 90th-percentile frame meets its deadline
+- 10,000 nodes, **`frameOverrunMs` P50 ≤ 0** while panning and zooming — the median frame
+  meets its deadline ✅ *(met on the reference device; §6.8)*
+- 10,000 nodes, **`frameOverrunMs` P90 ≤ 0** — ✗ *not met; see §6.8*
 - Cull + layout **under 2ms** per frame at 10k
 - **Zero allocations** in the steady-state pan loop
 - Composition count bounded by the visible set, **asserted in tests** ✅ *(M1)*
+
+> **Revised again in M8 prep.** The single P90 target was split because P50 is met and P90
+> is not, and conflating them let a passing median hide a failing tail. Three runs on the
+> reference device put P90 in a 0.5ms band, so the ~+2ms miss is a real shortfall in the
+> code rather than measurement noise — the work outstanding is optimisation, not
+> instrumentation. P95 *is* thermally unreliable (a 6ms spread across the same runs) and no
+> claim should rest on it. Details in §6.8.
 
 > **Revised in M1.** The original target was "P90 frame time under 16ms", which
 > is the wrong target: it silently assumes a 60Hz panel. The M1 test device runs
@@ -627,13 +635,66 @@ rule, because a caller will hit it exactly once and be confused for an hour.
 - In zsh, a command stored in a variable is not word-split, so `$ADB shell ...` tries to
   exec the whole string as one filename. Scripts belong in a file run with `bash`.
 
-#### Still open
+#### Media was captured on an emulator
 
-- **Device media and the benchmark.** The phone is on a secure lock screen, so capture and
-  measurement moved to an emulator — fine for screenshots, useless for frame timing. The
-  §6.4 regression therefore remains unresolved, and the reference device question is now
-  also open, since the original Galaxy S20 FE is gone and cross-device frame numbers do not
-  compare.
+Screenshots and the README recording come from a Pixel 9 Pro XL emulator, which is fine
+for showing what the library draws and useless for frame timing. See §6.8 for the
+measurement work, which is on hardware.
+
+### 6.8 Settling the performance question
+
+**Reference device, from here on: Samsung Galaxy S25+ (SM-S936N), Android 16, 120Hz
+(~8.3ms budget), on battery** — not charging, so no charging heat — with no emulator
+running. The Galaxy S20 FE used for §6.1–6.4 is gone, so **those numbers are historical
+and do not compare**: cross-device frame timing says nothing useful.
+
+Three runs of identical code, `panZoomedOut` (all 10,000 nodes on screen, draw-only tier):
+
+| Run | `frameOverrun` P50 | P90 | P95 |
+|---|---|---|---|
+| 1 — first of the session | −3.96 | +1.90 | +10.92 |
+| 2 — immediately after run 1 | −3.33 | +2.39 | +16.72 |
+| 3 — after 6 minutes idle | −3.70 | +2.11 | +11.46 |
+
+And the other two cases (run 1 → run 2), for scale:
+
+| Case | overP90 run 1 | run 2 |
+|---|---|---|
+| `pan` — 1× zoom, ~20 nodes | +3.69 | +7.26 |
+| `panSimplified` — 0.4×, ~hundreds of nodes | +14.44 | +24.20 |
+
+#### What this establishes
+
+1. **P50 is met and reproducible.** The median frame is 3.3–4.0ms *inside* the deadline
+   with 10,000 nodes on screen. That is the claim the README makes.
+2. **P90 misses by ~2ms, and it is not noise.** Three runs land in a 0.5ms band
+   (1.90 / 2.39 / 2.11). This is a genuine shortfall in the code, so the outstanding work
+   is optimisation, not better instrumentation.
+3. **P95 is thermally unreliable** — a 6ms spread across the same three runs, with partial
+   recovery after idling. No claim should rest on it.
+4. **The worst case is mid zoom, not the biggest scene.** `panSimplified` at 0.4× is 6–10×
+   worse at P90 than the 10,000-node draw-only case, because hundreds of nodes are
+   *composed* there. That is the regime a real node editor sits in, and it is the same tier
+   that concealed the lambda-identity bug in §6.3 — the next optimisation target should be
+   there, not in the headline case.
+
+#### Corrections to earlier claims in this document
+
+- §6.4 attributed the high-percentile regression to probable thermal throttling. Thermal
+  drift is real but, at P90, small (±0.25ms here) — far too small to explain that
+  excursion. The honest position is that **the M3-vs-M4 comparison is unanswerable**: the
+  hardware it was measured on is gone. It is not resolved in the code's favour.
+- An earlier draft of §4 claimed P90 could not be measured precisely enough to judge. That
+  was wrong, and stated before the third run existed to check it. P90 is repeatable; the
+  code simply does not meet it.
+
+#### Methodology limits worth stating
+
+Clocks are not locked (that needs root or a lab rig), there is no cooldown between the
+three benchmark tests within a run, and 10 iterations is thin for tail percentiles. Those
+limits are why P95 is untrustworthy here. They do **not** undermine the P50 result or the
+P90 shortfall, both of which reproduce. Fixing them properly means a device with locked
+clocks or Firebase Test Lab, which is the same infrastructure the CI gap needs.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a
