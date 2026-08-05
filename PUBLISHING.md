@@ -19,7 +19,9 @@ username and password — *not* your portal login — are what the build uses.
 
 ### 2. GPG signing key
 
-Maven Central requires every artifact to be signed.
+Maven Central requires every artifact to be signed. **One key covers every artifact and
+namespace** — if you already publish from this account, reuse the existing key rather than
+generating another. A new key is only needed if the old one expired or was compromised.
 
 ```bash
 gpg --full-generate-key      # RSA 4096, no expiry is fine; use a real email
@@ -49,8 +51,23 @@ In the repo: Settings → Secrets and variables → Actions.
 |---|---|
 | `MAVEN_CENTRAL_USERNAME` | Portal user token username |
 | `MAVEN_CENTRAL_PASSWORD` | Portal user token password |
-| `SIGNING_KEY` | Full armored secret key from step 2, newlines included |
-| `SIGNING_KEY_PASSWORD` | Passphrase for that key |
+| `SIGNING_IN_MEMORY_KEY` | Full armored secret key from step 2, newlines included |
+| `SIGNING_IN_MEMORY_KEY_PASSWORD` | Passphrase for that key |
+
+These names match the Gradle properties the publish plugin reads
+(`signingInMemoryKey`), and the names already used on this account's other library, so
+the same four values can be pasted straight across.
+
+**Secrets are per-repository.** Having set them on another repo does not make them
+visible here, and their values cannot be read back out of GitHub — so they have to be
+entered again for this repository:
+
+```bash
+gh secret set MAVEN_CENTRAL_USERNAME --repo HagosAlema/LazyCanvas
+gh secret set MAVEN_CENTRAL_PASSWORD --repo HagosAlema/LazyCanvas
+gh secret set SIGNING_IN_MEMORY_KEY --repo HagosAlema/LazyCanvas < signing-key.asc
+gh secret set SIGNING_IN_MEMORY_KEY_PASSWORD --repo HagosAlema/LazyCanvas
+```
 
 ### 4. Local publishing (optional)
 

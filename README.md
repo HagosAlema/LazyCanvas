@@ -63,6 +63,17 @@ methodology that is not yet good enough to settle them — is written down in
 runners have no device and emulator frame timing is not evidence of anything; that gap is
 tracked, not papered over.
 
+## Install
+
+```kotlin
+dependencies {
+    implementation("io.github.hagosalema:lazycanvas:0.1.0")
+}
+```
+
+Requires **minSdk 24**. Compose artifacts come in transitively through a BOM, so you do
+not need to pin Compose versions yourself.
+
 ## Usage
 
 ```kotlin
