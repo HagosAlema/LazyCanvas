@@ -197,7 +197,7 @@ recorded rather than rediscovered):
 | **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration | **done** — see §6.4. Nested-scroll interop deferred |
 | **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing | **done** — see §6.5. Edge labels deferred |
 | **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | **done** — see §6.6 |
-| **M7** | Docs + samples | Node editor, whiteboard, mind-map samples; Dokka site; README with GIFs | |
+| **M7** | Docs + samples | Node editor and mind-map samples; Dokka site; README media | in progress |
 | **M8** | 1.0.0 | Maven Central release, announce | |
 
 ### 6.1 M1 decision gate: measured result
@@ -594,6 +594,46 @@ changes every frame as the camera moves and would need a recomposition path of i
 Shipping the enum without that would have frozen dead API into 1.0, so it was removed
 rather than left half-wired; Compose's own spatial semantics ordering applies in the
 meantime.
+
+### 6.7 M7 notes
+
+**Three samples** behind a chip switcher: `StressDemo` (10,000 nodes, 19,800 edges — kept
+first in the list because the macrobenchmark launches the activity cold and drives this
+screen by button label), `NodeEditorDemo` (a 7-node pipeline with bezier edges on node
+borders, node dragging, marquee, and edge taps), and `MindMapDemo` (radial, with two
+`edges()` calls at different routings to show routing is per-call rather than per-canvas).
+
+**Dokka** now sets a module name, links every declaration back to its source line, and has
+`reportUndocumented` on — which found 12 undocumented public declarations. All documented;
+the docs build is clean.
+
+#### The bug only a screenshot could find: canvas units are pixels
+
+Both samples originally authored node sizes as raw numbers (`96f` tall), which is ~27dp on
+a 3.5×-density screen. Labels clipped to invisible marks. **Nothing in the test suite could
+catch this** — host-side tests run at density 1.0, where the same numbers look fine. It
+took rendering on a real screen and looking at it.
+
+The samples now author layout in dp and multiply by density, and the README documents the
+rule, because a caller will hit it exactly once and be confused for an hour.
+
+#### Process notes worth keeping
+
+- A `str.replace` in a patch script **fails silently** when the search text does not match.
+  Two edits this milestone appeared to succeed and changed nothing; both were caught only
+  by grepping for the result afterwards. Prefer tools that error on a missed match.
+- The shell's working directory reset mid-session, so relative paths briefly pointed at a
+  different repository. Nothing was corrupted, but absolute paths are the fix.
+- In zsh, a command stored in a variable is not word-split, so `$ADB shell ...` tries to
+  exec the whole string as one filename. Scripts belong in a file run with `bash`.
+
+#### Still open
+
+- **Device media and the benchmark.** The phone is on a secure lock screen, so capture and
+  measurement moved to an emulator — fine for screenshots, useless for frame timing. The
+  §6.4 regression therefore remains unresolved, and the reference device question is now
+  also open, since the original Galaxy S20 FE is gone and cross-device frame numbers do not
+  compare.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a

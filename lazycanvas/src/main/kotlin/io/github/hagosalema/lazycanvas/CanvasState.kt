@@ -292,9 +292,11 @@ public class CanvasState(
         _viewportSize = size
     }
 
+    /** Camera position, magnification and viewport size, for logging and debugging. */
     override fun toString(): String =
         "CanvasState(offset=$offset, zoom=$zoom, viewportSize=$viewportSize)"
 
+    /** Holds [Saver], for persisting a camera across configuration change. */
     public companion object {
         /**
          * A [Saver] for [CanvasState], preserving camera position and zoom across

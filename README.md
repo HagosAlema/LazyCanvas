@@ -2,14 +2,29 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M6 — API frozen.** Not published yet. Culling, gestures, level-of-detail,
-> selection, node dragging, marquee select, edges, and accessibility all work, and the
-> public ABI is tracked in [`api/lazycanvas.api`](lazycanvas/api/lazycanvas.api) with a
-> CI gate. Still to come: docs and samples (M7), then release (M8).
-> Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes
-> panning with ~3.8ms of frame budget to spare at P90 on a Galaxy S20 FE at 120Hz;
-> a later run regressed at high percentiles and is unresolved pending a controlled
-> re-run on known hardware. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.3–6.5.
+<img src="docs/media/lazycanvas.gif" width="270" align="right" alt="Panning a canvas of 10,000 nodes: labels drop away as the camera pulls back, then the whole scene renders as flat rectangles.">
+
+**10,000 nodes and 19,800 edges on one canvas.** Only what's on screen is composed — and
+zoomed out, nodes stop being composed at all and render as draw commands instead. That is
+the whole idea; everything else follows from it.
+
+The clip on the right is the sample app: panning at 1×, then pulling back through the
+simplified tier, then framing all ten thousand nodes at once.
+
+<br clear="right">
+
+| Stress: 10k nodes | Node editor | Mind map |
+|---|---|---|
+| <img src="docs/media/stress.png" width="230" alt="A grid of 10,000 numbered nodes connected by hairline edges."> | <img src="docs/media/editor.png" width="230" alt="A seven-node processing pipeline joined by curved edges."> | <img src="docs/media/mindmap.png" width="230" alt="A radial mind map with curved branch edges and straight leaf edges."> |
+
+> **Status: M7 — docs and samples.** Not published yet. Every v1 feature works, the public
+> ABI is frozen in [`api/lazycanvas.api`](lazycanvas/api/lazycanvas.api) behind a CI gate,
+> and the sample app covers all of it. Release is M8.
+>
+> Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes panning
+> with ~3.8ms of frame budget to spare at P90 on a Galaxy S20 FE at 120Hz. A later run
+> regressed at high percentiles and is **unresolved** pending a controlled re-run on known
+> hardware. See [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) §6.3–6.5.
 
 ## Why
 
@@ -177,6 +192,24 @@ LazyCanvas(
 That adds pan and zoom as **accessibility actions** and keyboard controls (arrows pan,
 `+`/`-` zoom, `0` resets) — camera movement that does not require a gesture — plus a
 canvas description, per-node labels, and `selected` state so selection is announced.
+
+## Canvas units are pixels
+
+The one thing that surprises people. Node bounds are in canvas units, and one canvas
+unit at 1× zoom is **one pixel** — not one dp. A node declared 96 units tall is about
+27dp on a 3.5×-density phone: too short for a 16sp label, so the text silently clips.
+
+If you want device-independent sizes, convert once when you build your layout:
+
+```kotlin
+val density = LocalDensity.current.density
+val nodes = remember(density) {
+    graph.nodes.map { it.copy(width = 150f * density, height = 68f * density) }
+}
+```
+
+Both samples do this. Worth knowing that host-side tests run at density 1.0, where the
+raw numbers happen to look fine — so this class of bug shows up only on a real screen.
 
 ## Two coordinate spaces
 

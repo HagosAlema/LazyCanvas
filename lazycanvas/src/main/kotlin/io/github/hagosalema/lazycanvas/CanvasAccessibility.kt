@@ -37,6 +37,7 @@ public class CanvasAccessibility(
     public val canvasLabel: String = DefaultCanvasLabel,
     public val nodeLabel: (key: Any) -> String? = { null },
 ) {
+    /** Holds [DefaultCanvasLabel]. */
     public companion object {
         /**
          * Describes the interaction model, not just the widget: "canvas" alone tells a

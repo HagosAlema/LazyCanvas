@@ -49,6 +49,31 @@ kotlin {
     }
 }
 
+// --- API documentation -------------------------------------------------------------
+
+dokka {
+    moduleName.set("LazyCanvas")
+    dokkaSourceSets.configureEach {
+        // "Every public declaration is documented" is only meaningful if undocumented
+        // ones are visible, so they are reported rather than silently skipped.
+        reportUndocumented.set(true)
+        skipEmptyPackages.set(true)
+        jdkVersion.set(17)
+
+        // Deep links from the docs back to the exact line of source. Requires the repo
+        // to exist at this URL, which it does not yet — harmless until then, and one
+        // less thing to remember at release time.
+        sourceLink {
+            localDirectory.set(file("src/main/kotlin"))
+            remoteUrl("https://github.com/HagosAlema/LazyCanvas/tree/master/lazycanvas/src/main/kotlin")
+            remoteLineSuffix.set("#L")
+        }
+    }
+    pluginsConfiguration.html {
+        footerMessage.set("LazyCanvas — Apache 2.0")
+    }
+}
+
 // --- Public ABI tracking -----------------------------------------------------------
 //
 // A checked-in dump of the public ABI, so a breaking change has to be an explicit,

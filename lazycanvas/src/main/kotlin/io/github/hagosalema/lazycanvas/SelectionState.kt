@@ -25,20 +25,26 @@ public class SelectionState {
     /** Live view of the selected keys. Reading it in composition subscribes to changes. */
     public val selectedKeys: Set<Any> get() = selected.keys
 
+    /** How many nodes are selected. */
     public val size: Int get() = selected.size
 
+    /** True when nothing is selected. */
     public val isEmpty: Boolean get() = selected.isEmpty()
 
+    /** Whether the node with this [key] is selected. */
     public fun isSelected(key: Any): Boolean = selected.containsKey(key)
 
+    /** Adds [key] to the selection, leaving the rest of it alone. */
     public fun select(key: Any) {
         selected[key] = Unit
     }
 
+    /** Removes [key] from the selection. */
     public fun deselect(key: Any) {
         selected.remove(key)
     }
 
+    /** Selects [key] if it is not selected, deselects it if it is. */
     public fun toggle(key: Any) {
         if (selected.containsKey(key)) selected.remove(key) else selected[key] = Unit
     }
@@ -60,6 +66,7 @@ public class SelectionState {
         keys.forEach { selected[it] = Unit }
     }
 
+    /** Deselects everything. */
     public fun clear() {
         selected.clear()
     }

@@ -95,13 +95,16 @@ public class LodThresholds(
         }
     }
 
+    /** Two threshold sets are equal when both zoom levels match. */
     override fun equals(other: Any?): Boolean =
         other is LodThresholds &&
             other.simplifiedBelow == simplifiedBelow &&
             other.drawOnlyBelow == drawOnlyBelow
 
+    /** Consistent with [equals]. */
     override fun hashCode(): Int = 31 * simplifiedBelow.hashCode() + drawOnlyBelow.hashCode()
 
+    /** Both thresholds, for logging and debugging. */
     override fun toString(): String =
         "LodThresholds(simplifiedBelow=$simplifiedBelow, drawOnlyBelow=$drawOnlyBelow)"
 }
