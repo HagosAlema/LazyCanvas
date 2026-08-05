@@ -126,9 +126,10 @@ deferred to 1.1, since every app wants different semantics.
 
 ### 3.8 Accessibility
 
-Semantics per node, spatially-ordered focus traversal, keyboard pan/zoom,
+Semantics per node, keyboard pan/zoom, and non-gesture camera actions, plus
 TalkBack announcements for selection. Scoped modestly, not skipped — it's a
-credibility marker.
+credibility marker. *Spatially-ordered focus traversal was dropped rather than
+half-built; see §6.6 for why.*
 
 ## 4. Performance targets
 
@@ -179,7 +180,7 @@ recorded rather than rediscovered):
    of `compose(index)` + `Measurable.measure(...)`. Relevant to the M1 decision:
    building the library's core on it means tracking that churn release to
    release.
-4. **Public-ABI tracking does not work yet** and is deferred to M6: the
+4. **Public-ABI tracking** — *resolved in M6, see §6.6.* The original finding: the
    standalone `binary-compatibility-validator` plugin registers no tasks (it keys
    off the Kotlin plugin being applied), and KGP's experimental `abiValidation`
    fails with "provider has no value" because its Android variant wiring is
@@ -195,7 +196,7 @@ recorded rather than rediscovered):
 | **M3** | LOD tiers + perf pass | §4 targets met and locked into CI | **done** — see §6.3 |
 | **M4** | Interaction | Node drag, selection incl. marquee, gesture arbitration | **done** — see §6.4. Nested-scroll interop deferred |
 | **M5** | Edges | Three routing modes, edge culling, batched draw, hit-testing | **done** — see §6.5. Edge labels deferred |
-| **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | |
+| **M6** | A11y + API freeze | Semantics, keyboard nav, ABI tracking working, baseline committed | **done** — see §6.6 |
 | **M7** | Docs + samples | Node editor, whiteboard, mind-map samples; Dokka site; README with GIFs | |
 | **M8** | 1.0.0 | Maven Central release, announce | |
 
@@ -524,6 +525,75 @@ Both want the same thing: a controlled re-run on known hardware.
 culling pass (a label can be onscreen while most of its edge is not) and would reintroduce
 per-edge composition, which is exactly what this milestone avoided. It deserves a
 deliberate design rather than a tail-end addition.
+
+### 6.6 M6 results
+
+#### Public ABI tracking now works
+
+The blocker recorded in §5 is resolved, and the cause turned out to be mundane: KGP's
+`abiValidation.binariesSource` has **no default value**, so the "provider has no value"
+failure was an unset choice rather than broken Android wiring. Setting it, however, still
+fails for all three enum values (`MAIN_COMPILATION`, `NON_TEST_COMPILATIONS`,
+`MAVEN_PUBLICATIONS`) — its compilation lookup finds nothing under AGP 9's built-in
+Kotlin. The standalone `binary-compatibility-validator` plugin remains unusable for the
+original reason: it keys off the Kotlin plugin being *applied*, which AGP 9 forbids.
+
+So the dump is hand-rolled: `javap` over the release AAR's classes, filtered and sorted
+into `lazycanvas/api/lazycanvas.api`, with `checkPublicApi` wired into `check` and into
+CI. Tasks: `dumpPublicApi` to regenerate, `checkPublicApi` to verify.
+
+**The filtering was the whole difficulty**, and getting it wrong would have produced a
+gate nobody trusts:
+
+1. Kotlin `internal` **classes** compile to public JVM classes, so `SpatialIndex`,
+   `EdgeProvider` and friends appeared as API. Filtered by scanning sources for
+   `internal` type declarations.
+2. Internal top-level **functions and properties** are not name-mangled either, so
+   `canvasInput` and `panStepDelta` looked like API too. Same scan, extended to
+   callables plus their generated `get`/`set` accessors.
+3. Functions taking an inline value class get a `-HASH` suffix (`Offset` is a `long`
+   underneath), so `edgeBounds` appears as `edgeBounds-Wko1d7g` and name matching
+   missed it. Identifiers cannot contain `-`, so anything after one is mangling and is
+   stripped *for matching* — the printed signature keeps it, because the mangled name
+   is the ABI.
+4. Kotlin `private` classes compile to package-private, and javap reports visibility, so
+   they filter themselves out by requiring `public`.
+5. File facades left with nothing public in them are dropped as noise.
+
+**The gate was verified to actually fail**, by adding a throwaway public function and
+watching `checkPublicApi` reject it, then reverting. A gate that cannot fail is worse
+than no gate, and this session already produced one benchmark that was silently
+measuring the wrong workload.
+
+Result: 22 public types, no implementation detail. The scan is a heuristic; the tidier
+alternative is moving implementation types into an `.internal` subpackage and filtering
+on that, which also warns off Java consumers. That is a whole-codebase move and was not
+worth doing in the same breath as freezing the API.
+
+#### Accessibility
+
+The point of this work is not decoration: a pannable, zoomable canvas is **unreachable**
+for a screen-reader or switch user, because panning is a gesture they cannot perform, so
+everything past the first viewport may as well not exist. `CanvasAccessibility` therefore
+adds, in order of importance:
+
+- **Camera controls that are not gestures** — pan and zoom as custom accessibility
+  actions, plus keyboard control (arrows pan, `+`/`-` zoom, `0` resets). Tests assert the
+  actions *actually move the camera*, not merely that they are present.
+- A canvas description that states what can be done, not just what the widget is.
+- Per-node labels and `selected` state, so selection is announced.
+
+It is opt-in via a nullable parameter, and the per-node semantics wrapper is only added
+when enabled — so the common path keeps one layout node per node instead of two.
+
+**Deliberately not built:** custom traversal ordering. A first draft had
+`NodeTraversalOrder` and a reading-order sort, then hit a real conflict: Compose derives
+both draw order and semantics order from placement order, so placing in reading order
+would change z-order. Resolving it properly means per-node `traversalIndex`, which
+changes every frame as the camera moves and would need a recomposition path of its own.
+Shipping the enum without that would have frozen dead API into 1.0, so it was removed
+rather than left half-wired; Compose's own spatial semantics ordering applies in the
+meantime.
 
 M0 put publishing first deliberately. Signing keys, Sonatype verification, and CI
 secrets are where solo library projects stall, and discovering that in M8 is how a

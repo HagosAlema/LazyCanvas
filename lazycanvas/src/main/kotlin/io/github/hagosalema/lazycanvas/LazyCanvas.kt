@@ -1,6 +1,7 @@
 package io.github.hagosalema.lazycanvas
 
 import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -18,6 +19,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.SubcomposeLayoutState
 import androidx.compose.ui.layout.SubcomposeSlotReusePolicy
@@ -88,6 +92,10 @@ private val DefaultMarqueeColor = Color(0xFF3F72AF)
  *   sees.
  * @param edgeTapTolerance how close a tap must be to an edge, in screen pixels. A
  *   2px stroke is far too thin to hit reliably, so the target is widened.
+ * @param accessibility describes the canvas to assistive technology and adds camera
+ *   controls that are not gestures — the part that decides whether a screen-reader or
+ *   keyboard user can reach content beyond the first viewport at all. Null leaves the
+ *   canvas undescribed and gesture-only.
  * @param marqueeColor colour of the marquee rectangle.
  * @param content node declarations. Re-evaluated when the caller recomposes.
  */
@@ -103,6 +111,7 @@ public fun LazyCanvas(
     onNodeDragEnd: (() -> Unit)? = null,
     onEdgeTap: ((edgeKey: Any) -> Unit)? = null,
     edgeTapTolerance: Float = 12f,
+    accessibility: CanvasAccessibility? = null,
     marqueeColor: Color = DefaultMarqueeColor,
     content: LazyCanvasScope.() -> Unit,
 ) {
@@ -153,8 +162,24 @@ public fun LazyCanvas(
     // One scope per node rather than one shared instance, because isSelected is
     // per-node: a shared mutable scope would report whichever node was composed last.
     val makeContent: (Int) -> @Composable () -> Unit = { index ->
-        val scope = NodeScopeImpl(state, lod, holder.keyOf(index), selection)
-        val nodeContent: @Composable () -> Unit = { provider.Content(index, scope) }
+        val key = holder.keyOf(index)
+        val scope = NodeScopeImpl(state, lod, key, selection)
+        val nodeContent: @Composable () -> Unit = if (accessibility == null) {
+            { provider.Content(index, scope) }
+        } else {
+            {
+                // Only wrapped when accessibility is on, so the common path keeps one
+                // layout node per node rather than two.
+                Box(
+                    Modifier.semantics {
+                        accessibility.nodeLabel(key)?.let { contentDescription = it }
+                        if (selection != null) selected = scope.isSelected
+                    },
+                ) {
+                    provider.Content(index, scope)
+                }
+            }
+        }
         nodeContent
     }
 
@@ -162,6 +187,13 @@ public fun LazyCanvas(
         state = subcomposeState,
         modifier = modifier
             .clipToBounds()
+            .then(
+                if (accessibility == null) {
+                    Modifier
+                } else {
+                    Modifier.canvasAccessibility(state, accessibility)
+                },
+            )
             .canvasInput(
                 state = state,
                 enabled = gesturesEnabled,

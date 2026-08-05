@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.github.hagosalema.lazycanvas.CanvasAccessibility
 import io.github.hagosalema.lazycanvas.CanvasDragMode
 import io.github.hagosalema.lazycanvas.EdgeRouting
 import io.github.hagosalema.lazycanvas.LazyCanvas
@@ -211,6 +212,11 @@ private fun CanvasStressDemo() {
             state = state,
             selection = selection,
             dragMode = dragMode,
+            // Without this the canvas is gesture-only, which means unreachable for a
+            // screen-reader or keyboard user beyond the first viewport.
+            accessibility = remember {
+                CanvasAccessibility(nodeLabel = { key -> "Node $key" })
+            },
             // The canvas reports the delta; the app owns node positions. That is the
             // only arrangement that works when bounds come from app data.
             onNodeDrag = if (!nodeDragEnabled) null else { keys, delta ->

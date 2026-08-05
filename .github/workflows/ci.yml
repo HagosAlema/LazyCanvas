@@ -38,6 +38,9 @@ jobs:
       - name: Assemble library
         run: ./gradlew :lazycanvas:assembleRelease
 
+      - name: Public ABI unchanged
+        run: ./gradlew :lazycanvas:checkPublicApi
+
       - name: Assemble sample and benchmark
         run: ./gradlew :sample:assembleDebug :benchmark:assembleBenchmark
 

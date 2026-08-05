@@ -2,9 +2,10 @@
 
 A virtualized, infinitely pannable and zoomable 2D canvas for Jetpack Compose.
 
-> **Status: M5 — feature-complete for v1.** Not published yet. Culling, gestures,
-> level-of-detail, selection, node dragging, marquee select, and edges all work.
-> Still to come: accessibility and the API freeze (M6), docs and samples (M7).
+> **Status: M6 — API frozen.** Not published yet. Culling, gestures, level-of-detail,
+> selection, node dragging, marquee select, edges, and accessibility all work, and the
+> public ABI is tracked in [`api/lazycanvas.api`](lazycanvas/api/lazycanvas.api) with a
+> CI gate. Still to come: docs and samples (M7), then release (M8).
 > Performance: the last trustworthy measurement (M3) had 10,000 on-screen nodes
 > panning with ~3.8ms of frame budget to spare at P90 on a Galaxy S20 FE at 120Hz;
 > a later run regressed at high percentiles and is unresolved pending a controlled
@@ -157,6 +158,25 @@ Supplying `placeholder` is what opts a node into that tier — without one it ke
 composing at every zoom, which is correct but slower. Geometry arrives as primitives
 rather than a `Rect` because this path can run for thousands of nodes per frame, and
 `Offset`/`Size` are inline value classes while `Rect` is not.
+
+## Accessibility
+
+A pannable, zoomable canvas is effectively unreachable for a screen-reader or switch
+user: panning is a gesture they cannot perform, so everything past the first viewport
+might as well not exist. Opting in fixes that:
+
+```kotlin
+LazyCanvas(
+    state = state,
+    accessibility = remember {
+        CanvasAccessibility(nodeLabel = { key -> "Node $key" })
+    },
+) { /* ... */ }
+```
+
+That adds pan and zoom as **accessibility actions** and keyboard controls (arrows pan,
+`+`/`-` zoom, `0` resets) — camera movement that does not require a gesture — plus a
+canvas description, per-node labels, and `selected` state so selection is announced.
 
 ## Two coordinate spaces
 
