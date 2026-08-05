@@ -27,8 +27,11 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      # Note the minor version: the SDK publishes minor-versioned platforms now
+      # ("android-36.1", "android-37.0"), and plain "platforms;android-37" does not exist,
+      # so sdkmanager warns and exits non-zero.
       - name: Install platform 37
-        run: sdkmanager --install "platforms;android-37"
+        run: sdkmanager --install "platforms;android-37.0"
 
       - uses: gradle/actions/setup-gradle@v4
 
